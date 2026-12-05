@@ -304,12 +304,13 @@ class Guard:
     # ---- Telegram 指令 ----
     def handle_updates(self, wait=0):
         ups = self.tg.updates(self.st['tg_offset'], wait)
-        handled = 0
+        handled = others = 0
         for u in ups:
             self.st['tg_offset'] = max(self.st['tg_offset'], int(u.get('update_id', 0)) + 1)
             msg = u.get('message') or {}
             chat = str((msg.get('chat') or {}).get('id', ''))
             if chat != CHAT:                 # 只聽主人的
+                others += 1
                 continue
             text = (msg.get('text') or '').strip()
             lines = [x.strip() for x in text.splitlines() if x.strip()]
@@ -318,8 +319,9 @@ class Guard:
                 handled += 1
         if ups:
             self.store.save()               # 馬上存，避免同一個指令做兩次
-        if handled:
-            log(f'處理了 {handled} 個指令')
+        if ups or not wait:
+            log(f'Telegram 新訊息 {len(ups)} 則，處理 {handled} 個指令'
+                + (f'（{others} 則不是 TELEGRAM_CHAT_ID 傳的，略過）' if others else ''))
         return handled
 
     def command(self, text):
