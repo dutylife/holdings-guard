@@ -1,0 +1,559 @@
+# -*- coding: utf-8 -*-
+"""TIDEWISE 持股守門員
+
+盤中持股第一次跌破「支二」就用 Telegram 通知一次；收盤站回支二以上才重新盯。
+支一／支二跟 TIDEWISE UP 同一套公式（levels.py），每天早上用昨天收盤算一次。
+
+持股清單、通知紀錄都加密存在 state.enc（密碼＝Secrets 的 HOLDINGS_KEY），
+所以 repo 是公開的也看不到你的持股。執行紀錄（log）只寫數量和狀態，不寫代號、價格。
+
+Telegram 指令（只聽 TELEGRAM_CHAT_ID 這個人）：
+  買 3491 100    賣 3491 50    賣 3491    持股    說明
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+import pandas as pd
+import requests
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+import levels
+
+TW = timezone(timedelta(hours=8))
+ROOT = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(ROOT, 'state.enc')
+SALT_FILE = os.path.join(ROOT, 'salt.txt')
+UA = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) TIDEWISE-guard/1.0',
+      'Accept': 'application/json, */*'}
+
+# 台股休市（不含週六日），臺灣證券交易所 115／116 年開休市表。之後的年份：
+# 平日一律當交易日，但 09:20 還沒有任何成交就當作休市、收工。
+HOLIDAYS = {
+    '2026-01-01', '2026-02-12', '2026-02-13', '2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19',
+    '2026-02-20', '2026-02-27', '2026-04-03', '2026-04-06', '2026-05-01', '2026-06-19', '2026-09-25',
+    '2026-09-28', '2026-10-09', '2026-10-26', '2026-12-25',
+    '2027-01-01', '2027-02-02', '2027-02-03', '2027-02-04', '2027-02-05', '2027-02-08', '2027-02-09',
+    '2027-02-10', '2027-03-01', '2027-04-05', '2027-04-06', '2027-04-30', '2027-06-09', '2027-09-15',
+    '2027-09-28', '2027-10-11', '2027-10-25', '2027-12-24', '2027-12-31',
+}
+
+WAKE = (8, 30)        # 08:30 以後被叫起來才開工（cron-job.org 08:45 叫）
+OPEN = (9, 0)
+END = (13, 36)        # 13:30 收盤，多等幾分鐘拿最後一筆
+QUOTE_EVERY = 60      # 每 60 秒看一次報價
+SUFFIX = {'TW': '.TW', 'TWO': '.TWO'}
+MARKET_NAME = {'TW': '上市', 'TWO': '上櫃'}
+
+TOKEN = os.environ.get('TELEGRAM_TOKEN', '').strip()
+CHAT = os.environ.get('TELEGRAM_CHAT_ID', '').strip()
+KEY = os.environ.get('HOLDINGS_KEY', '')
+EVENT = os.environ.get('GITHUB_EVENT_NAME', 'manual')
+
+
+# ───────────────────────── 小工具 ─────────────────────────
+def now_tw():
+    return datetime.now(TW)
+
+
+def hm(t):
+    return (t.hour, t.minute)
+
+
+def log(msg):
+    """公開 repo 的 log 誰都看得到：這裡只寫狀態，不寫代號、價格、token。"""
+    print(now_tw().strftime('%H:%M:%S'), msg, flush=True)
+
+
+def is_trading_day(d):
+    return d.weekday() < 5 and d.isoformat() not in HOLIDAYS
+
+
+def fmt(v):
+    """價位顯示：整數不帶小數，其他最多兩位。"""
+    if v is None:
+        return '—'
+    v = float(v)
+    if abs(v - round(v)) < 1e-6:
+        return f'{v:,.0f}'
+    return f'{v:,.2f}'.rstrip('0').rstrip('.')
+
+
+def md(iso):
+    return f'{int(iso[5:7])}/{int(iso[8:10])}'
+
+
+# ───────────────────────── Telegram ─────────────────────────
+class Telegram:
+    def __init__(self, token, chat):
+        self.base = f'https://api.telegram.org/bot{token}/'
+        self.chat = str(chat)
+
+    def call(self, method, wait=20, **params):
+        try:
+            r = requests.post(self.base + method, json=params, timeout=wait)
+            data = r.json()
+            if not data.get('ok'):
+                log(f'Telegram {method} 被拒絕（HTTP {r.status_code}）')
+                return None
+            return data.get('result')
+        except Exception as e:      # 不印錯誤內容：裡面可能有含 token 的網址
+            log(f'Telegram {method} 連不上（{type(e).__name__}）')
+            return None
+
+    def send(self, text, silent=False):
+        return self.call('sendMessage', chat_id=self.chat, text=text,
+                         disable_notification=bool(silent), disable_web_page_preview=True)
+
+    def updates(self, offset, wait=0):
+        return self.call('getUpdates', wait=wait + 15, offset=offset, timeout=wait,
+                         allowed_updates=['message']) or []
+
+
+# ───────────────────────── 加密存檔 ─────────────────────────
+def new_state():
+    return {'v': 1, 'holdings': {}, 'levels': {}, 'levels_for': '', 'alert': {},
+            'tg_offset': 0, 'done': '', 'done_at': 0, 'hello': '', 'warned': ''}
+
+
+def git_push():
+    if os.environ.get('GITHUB_ACTIONS') != 'true':
+        return True
+    subprocess.run(['git', 'add', 'state.enc'], cwd=ROOT, capture_output=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'update'], cwd=ROOT, capture_output=True)
+    for _ in range(3):
+        if subprocess.run(['git', 'push', '-q'], cwd=ROOT, capture_output=True).returncode == 0:
+            return True
+        subprocess.run(['git', 'pull', '--rebase', '-q'], cwd=ROOT, capture_output=True)
+        time.sleep(3)
+    log('存檔推不上 GitHub（git push 失敗）')
+    return False
+
+
+class Store:
+    def __init__(self, key):
+        salt = base64.b64decode(open(SALT_FILE, encoding='utf-8').read().strip())
+        kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=390000)
+        self.f = Fernet(base64.urlsafe_b64encode(kdf.derive(key.encode('utf-8'))))
+        self.st = new_state()
+        self.key_changed = False
+        if os.path.exists(STATE_FILE):
+            try:
+                self.st.update(json.loads(self.f.decrypt(open(STATE_FILE, 'rb').read()).decode('utf-8')))
+            except (InvalidToken, ValueError):
+                self.key_changed = True
+        self._saved = self._dump()
+
+    def _dump(self):
+        return json.dumps(self.st, ensure_ascii=False, sort_keys=True)
+
+    def save(self):
+        s = self._dump()
+        if s == self._saved and not self.key_changed:
+            return False
+        with open(STATE_FILE, 'wb') as fh:
+            fh.write(self.f.encrypt(s.encode('utf-8')))
+        self._saved = s
+        self.key_changed = False
+        git_push()
+        return True
+
+
+# ───────────────────────── 行情 ─────────────────────────
+def yahoo_chart(symbol, params):
+    """回傳 chart.result[0]；查無此代號回 None；連線問題丟 RuntimeError（不帶網址）。"""
+    last = 'unknown'
+    for host in ('query1', 'query2'):
+        try:
+            r = requests.get(f'https://{host}.finance.yahoo.com/v8/finance/chart/{symbol}',
+                             params=params, headers=UA, timeout=12)
+            if r.status_code == 404:
+                return None
+            r.raise_for_status()
+            res = (r.json().get('chart') or {}).get('result')
+            return res[0] if res else None
+        except Exception as e:
+            last = type(e).__name__
+    raise RuntimeError(last)
+
+
+def daily_bars(code, market, before):
+    """一年日 K（跟 TIDEWISE UP 一樣用 Yahoo 1y），只留 before 這天之前的 K 棒。"""
+    res = yahoo_chart(code + SUFFIX[market], {'range': '1y', 'interval': '1d'})
+    if not res:
+        return None
+    ts = res.get('timestamp') or []
+    q = (res.get('indicators') or {}).get('quote', [{}])[0]
+    rows = []
+    for i, stamp in enumerate(ts):
+        vals = {k: (q.get(k) or [None] * len(ts))[i] for k in ('open', 'high', 'low', 'close')}
+        if any(vals[k] is None for k in vals):
+            continue
+        d = datetime.fromtimestamp(stamp, TW).date()
+        if d >= before:
+            continue
+        rows.append({'date': d.isoformat(), **vals})
+    return pd.DataFrame(rows) if rows else None
+
+
+def quote(code, market):
+    """盤中報價：現價、今天最低、資料日期。"""
+    res = yahoo_chart(code + SUFFIX[market], {'range': '1d', 'interval': '1m'})
+    if not res:
+        return None
+    meta = res.get('meta') or {}
+    q = (res.get('indicators') or {}).get('quote', [{}])[0]
+    lows = [x for x in (q.get('low') or []) if x is not None and x > 0]
+    closes = [x for x in (q.get('close') or []) if x is not None and x > 0]
+    price = meta.get('regularMarketPrice') or (closes[-1] if closes else None)
+    low = meta.get('regularMarketDayLow') or None
+    if lows:
+        low = min(lows + ([low] if low else []))
+    stamp = meta.get('regularMarketTime')
+    day = datetime.fromtimestamp(stamp, TW).date() if stamp else None
+    return {'price': price, 'low': low, 'day': day}
+
+
+_LISTS = None
+
+
+def stock_lists():
+    """代號 → (名稱, 市場)。證交所、櫃買中心公司基本資料（跟 TIDEWISE UP 同來源）。"""
+    global _LISTS
+    if _LISTS is not None:
+        return _LISTS
+    out = {}
+    for market, url in (('TW', 'https://openapi.twse.com.tw/v1/opendata/t187ap03_L'),
+                        ('TWO', 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O')):
+        try:
+            r = requests.get(url, headers=UA, timeout=20)
+            r.raise_for_status()
+            for rec in r.json():
+                code = next((str(rec[k]).strip() for k in ('公司代號', 'SecuritiesCompanyCode', 'CompanyCode', 'Code')
+                             if rec.get(k)), '')
+                name = next((str(rec[k]).strip() for k in ('公司簡稱', 'CompanyAbbreviation', 'CompanyShortName',
+                                                             '公司名稱', 'CompanyName') if rec.get(k)), '')
+                if code and name:
+                    out.setdefault(code, (name, market))
+        except Exception as e:
+            log(f'公司名單（{MARKET_NAME[market]}）抓不到（{type(e).__name__}）')
+    _LISTS = out
+    return out
+
+
+def find_stock(token):
+    """「3491」或「昇達科」→ [(代號, 名稱, 市場)]；找不到回 []，多筆回多筆。"""
+    t = token.strip().upper()
+    lists = stock_lists()
+    if t in lists:
+        return [(t, *lists[t])]
+    if re.fullmatch(r'\d{4,6}[A-Z]?', t):
+        for market in ('TW', 'TWO'):        # 名單沒有（ETF、名單抓不到）：直接問 Yahoo
+            try:
+                if yahoo_chart(t + SUFFIX[market], {'range': '5d', 'interval': '1d'}):
+                    return [(t, t, market)]
+            except RuntimeError:
+                pass
+        return []
+    exact = [(c, n, m) for c, (n, m) in lists.items() if n == token.strip()]
+    if exact:
+        return exact
+    return [(c, n, m) for c, (n, m) in lists.items() if token.strip() in n][:6]
+
+
+# ───────────────────────── 守門員本體 ─────────────────────────
+class Guard:
+    def __init__(self, store, tg):
+        self.store = store
+        self.st = store.st
+        self.tg = tg
+
+    # ---- 支撐壓力 ----
+    def calc_levels(self, code, before):
+        h = self.st['holdings'][code]
+        bars = daily_bars(code, h['market'], before)
+        return levels.compute_levels(bars) if bars is not None else None
+
+    def refresh_levels(self, today):
+        """早上：先看昨天收盤有沒有站回支二（解除通知），再用昨天收盤算今天的支一／支二。"""
+        failed = []
+        for code in list(self.st['holdings']):
+            try:
+                lv = self.calc_levels(code, today)
+            except RuntimeError:
+                lv = None
+            if not lv:
+                failed.append(code)
+                continue
+            al = self.st['alert'].get(code)
+            if al and lv['asof'] >= al['date'] and lv['close'] >= al['level']:
+                self.st['alert'].pop(code, None)          # 收盤站回支二：重新開始盯
+            self.st['levels'][code] = lv
+        self.st['levels_for'] = today.isoformat()
+        return failed
+
+    # ---- Telegram 指令 ----
+    def handle_updates(self, wait=0):
+        ups = self.tg.updates(self.st['tg_offset'], wait)
+        handled = 0
+        for u in ups:
+            self.st['tg_offset'] = max(self.st['tg_offset'], int(u.get('update_id', 0)) + 1)
+            msg = u.get('message') or {}
+            chat = str((msg.get('chat') or {}).get('id', ''))
+            if chat != CHAT:                 # 只聽主人的
+                continue
+            text = (msg.get('text') or '').strip()
+            if text:
+                self.command(text)
+                handled += 1
+        if ups:
+            self.store.save()               # 馬上存，避免同一個指令做兩次
+        if handled:
+            log(f'處理了 {handled} 個指令')
+        return handled
+
+    def command(self, text):
+        t = text.replace('　', ' ').translate(str.maketrans('０１２３４５６７８９，', '0123456789,')).strip()
+        if t.startswith('/'):
+            t = t[1:]
+        m = re.match(r'^(買進|買入|買|加入|加)\s*(\S+)(?:\s+([\d,]+)\s*(張|股)?)?\s*$', t)
+        if m:
+            return self.cmd_buy(m.group(2), self._shares(m.group(3), m.group(4)))
+        m = re.match(r'^(賣出|賣掉|賣|移除|刪除|刪)\s*(\S+)(?:\s+([\d,]+)\s*(張|股)?)?\s*$', t)
+        if m:
+            return self.cmd_sell(m.group(2), self._shares(m.group(3), m.group(4)))
+        if t in ('持股', '清單', 'list', '支撐', '支壓'):
+            return self.cmd_list()
+        return self.tg.send(HELP)
+
+    @staticmethod
+    def _shares(num, unit):
+        if not num:
+            return None
+        n = int(num.replace(',', ''))
+        return n * 1000 if unit == '張' else n
+
+    def _pick(self, token):
+        hits = find_stock(token)
+        if not hits:
+            self.tg.send(f'找不到「{token}」，請用股票代號，例如：買 3491 100')
+            return None
+        if len(hits) > 1:
+            self.tg.send('有好幾檔符合，請改用代號：\n' + '\n'.join(f'{c} {n}' for c, n, _ in hits))
+            return None
+        return hits[0]
+
+    def cmd_buy(self, token, shares):
+        hit = self._pick(token)
+        if not hit:
+            return
+        code, name, market = hit
+        h = self.st['holdings'].get(code)
+        if h:
+            if shares:
+                h['shares'] = (h.get('shares') or 0) + shares
+            head = f'已更新 {code} {h["name"]}'
+        else:
+            self.st['holdings'][code] = h = {'name': name, 'market': market, 'shares': shares}
+            head = f'已加入 {code} {name}'
+        lv = self._fresh_levels(code)
+        lines = [head + (f'｜{h["shares"]:,} 股' if h.get('shares') else '')]
+        if lv:
+            self.st['levels'][code] = lv
+            lines.append(f'支一 {fmt(lv["s1"])}　支二 {fmt(lv["s2"])}（依 {md(lv["asof"])} 收盤）')
+            lines.append('盤中第一次跌破支二會通知你一次。')
+        else:
+            lines.append('現在抓不到它的日 K，明天早上開工會再算支撐。')
+        self.tg.send('\n'.join(lines))
+
+    def cmd_sell(self, token, shares):
+        t = token.strip().upper()
+        code = t if t in self.st['holdings'] else next(
+            (c for c, h in self.st['holdings'].items() if h['name'] == token.strip()), None)
+        if not code:
+            return self.tg.send(f'持股裡沒有「{token}」。傳「持股」可以看清單。')
+        h = self.st['holdings'][code]
+        if shares and not h.get('shares'):
+            return self.tg.send(f'{code} {h["name"]} 沒有記股數，先繼續盯。\n'
+                                f'要整檔移除請傳「賣 {code}」。')
+        if shares and shares < h['shares']:
+            h['shares'] -= shares
+            return self.tg.send(f'已更新 {code} {h["name"]}｜剩 {h["shares"]:,} 股，繼續盯。')
+        self.st['holdings'].pop(code, None)
+        self.st['levels'].pop(code, None)
+        self.st['alert'].pop(code, None)
+        self.tg.send(f'已移除 {code} {h["name"]}，不再盯。')
+
+    def cmd_list(self):
+        hs = self.st['holdings']
+        if not hs:
+            return self.tg.send('目前沒有持股。傳「買 代號 股數」加入，例如：買 3491 100')
+        lines = ['📋 持股（盤中跌破支二會通知）']
+        for code, h in hs.items():
+            lv = self.st['levels'].get(code) if self._market_open() else None
+            lv = lv or self._fresh_levels(code)
+            q = None
+            try:
+                q = quote(code, h['market'])
+            except RuntimeError:
+                pass
+            lines.append('')
+            lines.append(f'{code} {h["name"]}' + (f'　{h["shares"]:,} 股' if h.get('shares') else ''))
+            if q and q.get('price'):
+                lines.append(f'  現價 {fmt(q["price"])}')
+            if lv:
+                lines.append(f'  支一 {fmt(lv["s1"])}　支二 {fmt(lv["s2"])}')
+                lines.append(f'  壓一 {fmt(lv["r1"])}　壓二 {fmt(lv["r2"])}（依 {md(lv["asof"])} 收盤）')
+                if lv.get('guess'):
+                    lines.append('  ※ 有些價位是 ATR 推估（歷史上沒有對應的高低點）')
+            else:
+                lines.append('  支撐壓力暫時抓不到')
+            al = self.st['alert'].get(code)
+            if al:
+                lines.append(f'  ⚠️ {md(al["date"])} 已通知跌破支二 {fmt(al["level"])}；收盤站回才會再盯')
+        self.tg.send('\n'.join(lines))
+
+    def _market_open(self):
+        n = now_tw()
+        return is_trading_day(n.date()) and OPEN <= hm(n) < END
+
+    def _fresh_levels(self, code):
+        """盤中用今天早上那組（昨天收盤）；收盤後連今天的 K 棒一起算（＝明天用的那組）。"""
+        n = now_tw()
+        before = n.date()
+        if not is_trading_day(n.date()) or hm(n) >= END:
+            before = n.date() + timedelta(days=1)
+        try:
+            return self.calc_levels(code, before)
+        except RuntimeError:
+            return None
+
+    # ---- 盤中 ----
+    def check_quotes(self, today):
+        """回傳 (試了幾檔, 成功筆數, 有今天成交的筆數)。"""
+        tried = ok = traded = 0
+        for code, h in list(self.st['holdings'].items()):
+            lv = self.st['levels'].get(code)
+            if not lv or lv.get('s2') is None:
+                continue
+            tried += 1
+            try:
+                q = quote(code, h['market'])
+            except RuntimeError:
+                continue
+            ok += 1
+            if not q or q.get('day') != today or not q.get('low'):
+                continue
+            traded += 1
+            if code in self.st['alert'] or q['low'] >= lv['s2']:
+                continue
+            self.st['alert'][code] = {'level': lv['s2'], 'date': today.isoformat(), 'low': q['low']}
+            self.tg.send('\n'.join([
+                f'⚠️ 跌破支二｜{code} {h["name"]}',
+                f'支二 {fmt(lv["s2"])} → 今天最低 {fmt(q["low"])}，現價 {fmt(q["price"])}',
+                f'支一 {fmt(lv["s1"])}　昨收 {fmt(lv["close"])}',
+                f'今天不再通知這檔；收盤站回 {fmt(lv["s2"])} 以上才會重新盯。']))
+            self.store.save()
+            log('發出 1 則跌破通知')
+        return tried, ok, traded
+
+    def run_day(self, today):
+        if self.st['levels_for'] != today.isoformat():
+            failed = self.refresh_levels(today)
+            self.store.save()
+        else:
+            failed = []
+        if self.st['hello'] != today.isoformat():
+            self.st['hello'] = today.isoformat()
+            hs = self.st['holdings']
+            if not hs:
+                text = '已上班（還沒有持股：傳「買 代號 股數」給我）'
+            else:
+                rows = [f'{c} {h["name"]}　支二 {fmt((self.st["levels"].get(c) or {}).get("s2"))}'
+                        + ('（已通知，等站回）' if c in self.st['alert'] else '')
+                        for c, h in hs.items()]
+                text = f'已上班｜今天盯 {len(hs)} 檔\n' + '\n'.join(rows)
+                if failed:
+                    text += f'\n（{len(failed)} 檔今天抓不到日 K，沿用上一次的支二）'
+            self.tg.send(text, silent=True)
+            self.store.save()
+        log(f'開工：盯 {len(self.st["holdings"])} 檔')
+
+        last_quote = 0.0
+        fails = 0
+        while True:
+            n = now_tw()
+            if hm(n) >= END:
+                break
+            if hm(n) >= OPEN and time.time() - last_quote >= QUOTE_EVERY:
+                last_quote = time.time()
+                tried, ok, traded = self.check_quotes(today)
+                fails = fails + 1 if tried and not ok else 0
+                if fails == 10 and self.st['warned'] != today.isoformat():
+                    self.st['warned'] = today.isoformat()
+                    self.tg.send('抓不到報價已經 10 分鐘，我會繼續重試。', silent=True)
+                    log('報價連續失敗 10 次')
+                if (hm(n) >= (9, 20) and ok and not traded and today.isoformat() > '2027-12-31'):
+                    self.tg.send('09:20 還沒有任何成交，看起來今天休市，先收工。', silent=True)
+                    break
+            # 用 Telegram 長輪詢當作等待：有指令馬上回，沒有就等到下一次看報價
+            wait = QUOTE_EVERY - (time.time() - last_quote) if hm(n) >= OPEN else 50
+            self.handle_updates(wait=int(max(1, min(50, wait))))
+        self.st['done'] = today.isoformat()
+        self.st['done_at'] = int(time.time())
+        self.store.save()
+        log('收工')
+
+
+HELP = ('我是持股守門員，可以這樣跟我說：\n'
+        '買 3491 100　加入持股（股數可以不寫，也可以寫「2張」）\n'
+        '賣 3491 50　賣掉一部分\n'
+        '賣 3491　整檔移除\n'
+        '持股　看清單和支撐壓力\n\n'
+        '每個交易日 08:45 左右開工；盤中第一次跌破支二會通知你一次，'
+        '收盤站回支二以上才會重新盯。')
+
+
+def main():
+    missing = [k for k, v in (('TELEGRAM_TOKEN', TOKEN), ('TELEGRAM_CHAT_ID', CHAT), ('HOLDINGS_KEY', KEY)) if not v]
+    if missing:
+        log('Secrets 少了：' + '、'.join(missing) + '（repo → Settings → Secrets and variables → Actions）')
+        sys.exit(1)
+    tg = Telegram(TOKEN, CHAT)
+    store = Store(KEY)
+    guard = Guard(store, tg)
+    if store.key_changed:
+        log('HOLDINGS_KEY 跟上次不一樣，舊存檔讀不到，重新開始')
+        tg.send('HOLDINGS_KEY 換過了，舊的持股清單讀不到。請重新傳「買 代號 股數」。')
+        store.save()
+
+    guard.handle_updates()
+    n = now_tw()
+    today = n.date()
+    manual = EVENT in ('workflow_dispatch', 'repository_dispatch', 'manual')
+    if is_trading_day(today) and WAKE <= hm(n) < END and store.st['done'] != today.isoformat():
+        guard.run_day(today)
+    elif manual:
+        if not is_trading_day(today):
+            tg.send('測試成功 ✅ 今天休市，不監控。', silent=True)
+        elif hm(n) < WAKE:
+            tg.send('測試成功 ✅ 還沒到 08:30，等一下會自動開工。', silent=True)
+        elif time.time() - store.st.get('done_at', 0) > 15 * 60:
+            tg.send('測試成功 ✅ 今天已經收盤，下一個交易日 08:45 開工。', silent=True)
+        log('手動／外部觸發：回報狀態後結束')
+    else:
+        log('排程：處理完指令後結束')
+    store.save()
+
+
+if __name__ == '__main__':
+    main()

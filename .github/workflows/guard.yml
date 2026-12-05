@@ -1,0 +1,41 @@
+name: 持股守門員
+
+on:
+  workflow_dispatch:          # cron-job.org 每個交易日 08:45 叫這個；也可以在 Actions 手動按 Run workflow
+  schedule:                   # 備援（GitHub 排程常常會晚到，所以多放幾個；時間是 UTC，台灣要 +8）
+    - cron: '31 0 * * 1-5'    # 台灣 08:31
+    - cron: '52 0 * * 1-5'    # 08:52
+    - cron: '13 1 * * 1-5'    # 09:13
+    - cron: '37 1 * * 1-5'    # 09:37
+    - cron: '7 2 * * 1-5'     # 10:07
+    - cron: '41 2 * * 1-5'    # 10:41
+    - cron: '23 * * * *'      # 每小時：收盤後處理 Telegram 指令（買／賣／持股）
+
+permissions:
+  contents: write             # 要把加密後的 state.enc 存回 repo
+
+concurrency:                  # 同一時間只跑一個；盤中那個在跑，其他的排隊（盤後才處理）
+  group: guard
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -q -r requirements.txt
+      - name: 設定存檔用的 git 身分
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: 守門
+        run: python guard.py
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HOLDINGS_KEY: ${{ secrets.HOLDINGS_KEY }}
