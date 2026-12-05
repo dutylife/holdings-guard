@@ -121,7 +121,7 @@ class Telegram:
 
 # ───────────────────────── 加密存檔 ─────────────────────────
 def new_state():
-    return {'v': 1, 'holdings': {}, 'levels': {}, 'levels_for': '', 'alert': {},
+    return {'v': 1, 'holdings': {}, 'levels': {}, 'levels_for': '', 'alerts': {},
             'tg_offset': 0, 'done': '', 'done_at': 0, 'hello': '', 'warned': ''}
 
 
@@ -151,6 +151,9 @@ class Store:
                 self.st.update(json.loads(self.f.decrypt(open(STATE_FILE, 'rb').read()).decode('utf-8')))
             except (InvalidToken, ValueError):
                 self.key_changed = True
+        old = self.st.pop('alert', None)            # 舊版只記支二 → 新版支一、支二分開記
+        for code, al in (old or {}).items():
+            self.st['alerts'].setdefault(code, {})['s2'] = al
         self._saved = self._dump()
 
     def _dump(self):
@@ -270,6 +273,25 @@ def find_stock(token):
     return [(c, n, m) for c, (n, m) in lists.items() if token.strip() in n][:6]
 
 
+def status_line(lv, q):
+    """盤中一句話：今天最低、現價 跟 昨天收盤算的支撐壓力 比。"""
+    s1, s2, r1, r2 = lv.get('s1'), lv.get('s2'), lv.get('r1'), lv.get('r2')
+    low, p = q.get('low'), q.get('price')
+    if not low or not p:
+        return None
+    if s1 is not None and low < s1:
+        if p >= s1:
+            return '✅ 今天曾跌破支一，現價已站回支一上面 → 支一有撐'
+        if s2 is not None and low < s2:
+            return '↩️ 今天跌破支二後拉回，但還在支一下面' if p >= s2 else '🔴 現價在支二下面'
+        return '🟡 現價在支一下面（還在支二上面）'
+    if r2 is not None and p > r2:
+        return '📈 現價站上壓二'
+    if r1 is not None and p > r1:
+        return '📈 現價站上壓一'
+    return '今天還沒碰到支一'
+
+
 # ───────────────────────── 守門員本體 ─────────────────────────
 class Guard:
     def __init__(self, store, tg):
@@ -284,7 +306,7 @@ class Guard:
         return levels.compute_levels(bars) if bars is not None else None
 
     def refresh_levels(self, today):
-        """早上：先看昨天收盤有沒有站回支二（解除通知），再用昨天收盤算今天的支一／支二。"""
+        """早上：先看昨天收盤有沒有站回支一／支二（解除通知），再用昨天收盤算今天的價位。"""
         failed = []
         for code in list(self.st['holdings']):
             try:
@@ -294,9 +316,12 @@ class Guard:
             if not lv:
                 failed.append(code)
                 continue
-            al = self.st['alert'].get(code)
-            if al and lv['asof'] >= al['date'] and lv['close'] >= al['level']:
-                self.st['alert'].pop(code, None)          # 收盤站回支二：重新開始盯
+            al = self.st['alerts'].get(code) or {}
+            for key, rec in list(al.items()):        # 收盤站回那條線：那條線重新開始盯
+                if lv['asof'] >= rec['date'] and lv['close'] >= rec['level']:
+                    al.pop(key, None)
+            if not al:
+                self.st['alerts'].pop(code, None)
             self.st['levels'][code] = lv
         self.st['levels_for'] = today.isoformat()
         return failed
@@ -378,7 +403,7 @@ class Guard:
         if lv:
             self.st['levels'][code] = lv
             lines.append(f'支一 {fmt(lv["s1"])}　支二 {fmt(lv["s2"])}（依 {md(lv["asof"])} 收盤）')
-            lines.append('盤中第一次跌破支二會通知你一次。')
+            lines.append('盤中跌破支一、支二會各通知你一次。')
         else:
             lines.append('現在抓不到它的日 K，明天早上開工會再算支撐。')
         self.tg.send('\n'.join(lines))
@@ -398,7 +423,7 @@ class Guard:
             return self.tg.send(f'已更新 {code} {h["name"]}｜剩 {h["shares"]:,} 股，繼續盯。')
         self.st['holdings'].pop(code, None)
         self.st['levels'].pop(code, None)
-        self.st['alert'].pop(code, None)
+        self.st['alerts'].pop(code, None)
         self.tg.send(f'已移除 {code} {h["name"]}，不再盯。')
 
     def cmd_query(self, token):
@@ -415,15 +440,7 @@ class Guard:
         except RuntimeError:
             pass
         lines = [f'🔎 {code} {name}（{MARKET_NAME[market]}）']
-        if q and q.get('price'):
-            lines.append(f'現價 {fmt(q["price"])}')
-        if lv:
-            lines.append(f'支一 {fmt(lv["s1"])}　支二 {fmt(lv["s2"])}')
-            lines.append(f'壓一 {fmt(lv["r1"])}　壓二 {fmt(lv["r2"])}（依 {md(lv["asof"])} 收盤）')
-            if lv.get('guess'):
-                lines.append('※ 有些價位是 ATR 推估（歷史上沒有對應的高低點）')
-        else:
-            lines.append('支撐壓力暫時抓不到')
+        lines += self._price_lines(lv, q, '')
         lines.append('（在你的持股裡，盤中會盯）' if held else f'（只是查詢，沒有加入持股；要盯它請傳「買 {code}」）')
         self.tg.send('\n'.join(lines))
 
@@ -431,7 +448,7 @@ class Guard:
         hs = self.st['holdings']
         if not hs:
             return self.tg.send('目前沒有持股。傳「買 代號 股數」加入，例如：買 3491 100')
-        lines = ['📋 持股（盤中跌破支二會通知）']
+        lines = ['📋 持股（盤中跌破支一、支二會通知）']
         for code, h in hs.items():
             lv = self.st['levels'].get(code) if self._market_open() else None
             lv = lv or self._fresh_levels(code)
@@ -442,19 +459,34 @@ class Guard:
                 pass
             lines.append('')
             lines.append(f'{code} {h["name"]}' + (f'　{h["shares"]:,} 股' if h.get('shares') else ''))
-            if q and q.get('price'):
-                lines.append(f'  現價 {fmt(q["price"])}')
-            if lv:
-                lines.append(f'  支一 {fmt(lv["s1"])}　支二 {fmt(lv["s2"])}')
-                lines.append(f'  壓一 {fmt(lv["r1"])}　壓二 {fmt(lv["r2"])}（依 {md(lv["asof"])} 收盤）')
-                if lv.get('guess'):
-                    lines.append('  ※ 有些價位是 ATR 推估（歷史上沒有對應的高低點）')
-            else:
-                lines.append('  支撐壓力暫時抓不到')
-            al = self.st['alert'].get(code)
-            if al:
-                lines.append(f'  ⚠️ {md(al["date"])} 已通知跌破支二 {fmt(al["level"])}；收盤站回才會再盯')
+            lines += self._price_lines(lv, q, '  ')
+            for key, label in (('s1', '支一'), ('s2', '支二')):
+                rec = (self.st['alerts'].get(code) or {}).get(key)
+                if rec:
+                    lines.append(f'  ⚠️ {md(rec["date"])} 已通知跌破{label} {fmt(rec["level"])}；收盤站回才會再盯')
         self.tg.send('\n'.join(lines))
+
+    def _price_lines(self, lv, q, pad):
+        """價格＋四個價位；盤中多一句「今天碰到哪條線、有沒有站回」。"""
+        out = []
+        live = self._market_open() and q and q.get('day') == now_tw().date()
+        if q and q.get('price'):
+            if live and q.get('low'):
+                out.append(f'{pad}現價 {fmt(q["price"])}　今天最低 {fmt(q["low"])}')
+            else:
+                out.append(f'{pad}{"現價" if live else "收盤價"} {fmt(q["price"])}')
+        if not lv:
+            out.append(f'{pad}支撐壓力暫時抓不到')
+            return out
+        out.append(f'{pad}支一 {fmt(lv["s1"])}　支二 {fmt(lv["s2"])}')
+        out.append(f'{pad}壓一 {fmt(lv["r1"])}　壓二 {fmt(lv["r2"])}（依 {md(lv["asof"])} 收盤）')
+        if lv.get('guess'):
+            out.append(f'{pad}※ 有些價位是 ATR 推估（歷史上沒有對應的高低點）')
+        if live:
+            st = status_line(lv, q)
+            if st:
+                out.append(pad + st)
+        return out
 
     def _market_open(self):
         n = now_tw()
@@ -477,7 +509,7 @@ class Guard:
         tried = ok = traded = 0
         for code, h in list(self.st['holdings'].items()):
             lv = self.st['levels'].get(code)
-            if not lv or lv.get('s2') is None:
+            if not lv or (lv.get('s1') is None and lv.get('s2') is None):
                 continue
             tried += 1
             try:
@@ -488,14 +520,27 @@ class Guard:
             if not q or q.get('day') != today or not q.get('low'):
                 continue
             traded += 1
-            if code in self.st['alert'] or q['low'] >= lv['s2']:
+            al = self.st['alerts'].get(code) or {}
+            low, s1, s2 = q['low'], lv.get('s1'), lv.get('s2')
+            rec = lambda lvl: {'level': lvl, 'date': today.isoformat(), 'low': low}
+            if s2 is not None and low < s2 and 's2' not in al:
+                al['s2'] = rec(s2)
+                if s1 is not None and 's1' not in al:
+                    al['s1'] = rec(s1)
+                text = [f'🔴 跌破支二｜{code} {h["name"]}',
+                        f'支二 {fmt(s2)} → 今天最低 {fmt(low)}，現價 {fmt(q["price"])}',
+                        f'支一 {fmt(s1)}　昨收 {fmt(lv["close"])}',
+                        f'今天不再通知這檔；收盤站回 {fmt(s2)} 以上才會重新盯支二。']
+            elif s1 is not None and low < s1 and 's1' not in al and 's2' not in al:
+                al['s1'] = rec(s1)
+                text = [f'🟡 跌破支一｜{code} {h["name"]}',
+                        f'支一 {fmt(s1)} → 今天最低 {fmt(low)}，現價 {fmt(q["price"])}',
+                        f'下一道是支二 {fmt(s2)}　昨收 {fmt(lv["close"])}',
+                        '支一今天不再通知；跌破支二會再通知一次。']
+            else:
                 continue
-            self.st['alert'][code] = {'level': lv['s2'], 'date': today.isoformat(), 'low': q['low']}
-            self.tg.send('\n'.join([
-                f'⚠️ 跌破支二｜{code} {h["name"]}',
-                f'支二 {fmt(lv["s2"])} → 今天最低 {fmt(q["low"])}，現價 {fmt(q["price"])}',
-                f'支一 {fmt(lv["s1"])}　昨收 {fmt(lv["close"])}',
-                f'今天不再通知這檔；收盤站回 {fmt(lv["s2"])} 以上才會重新盯。']))
+            self.st['alerts'][code] = al
+            self.tg.send('\n'.join(text))
             self.store.save()
             log('發出 1 則跌破通知')
         return tried, ok, traded
@@ -512,12 +557,16 @@ class Guard:
             if not hs:
                 text = '已上班（還沒有持股：傳「買 代號 股數」給我）'
             else:
-                rows = [f'{c} {h["name"]}　支二 {fmt((self.st["levels"].get(c) or {}).get("s2"))}'
-                        + ('（已通知，等站回）' if c in self.st['alert'] else '')
-                        for c, h in hs.items()]
+                rows = []
+                for c, h in hs.items():
+                    lv = self.st['levels'].get(c) or {}
+                    al = self.st['alerts'].get(c) or {}
+                    rows.append(f'{c} {h["name"]}　支一 {fmt(lv.get("s1"))}　支二 {fmt(lv.get("s2"))}'
+                                + ('（支二已通知，等站回）' if 's2' in al else
+                                   '（支一已通知，等站回）' if 's1' in al else ''))
                 text = f'已上班｜今天盯 {len(hs)} 檔\n' + '\n'.join(rows)
                 if failed:
-                    text += f'\n（{len(failed)} 檔今天抓不到日 K，沿用上一次的支二）'
+                    text += f'\n（{len(failed)} 檔今天抓不到日 K，沿用上一次的價位）'
             self.tg.send(text, silent=True)
             self.store.save()
         log(f'開工：盯 {len(self.st["holdings"])} 檔')
@@ -553,10 +602,11 @@ HELP = ('我是持股守門員，可以這樣跟我說：\n'
         '賣 3491 50　賣掉一部分\n'
         '賣 3491　整檔移除\n'
         '持股　看清單和支撐壓力\n'
-        '4991 或 環宇　只查這檔的支撐壓力，不加入持股\n'
+        '2330 或 台積　只查這檔的支撐壓力，不加入持股（盤中幾秒就回，'
+        '還會告訴你今天有沒有跌破支一又站回）\n'
         '一則訊息可以打好幾行，一行一個。\n\n'
-        '每個交易日 08:45 左右開工；盤中第一次跌破支二會通知你一次，'
-        '收盤站回支二以上才會重新盯。')
+        '每個交易日 08:45 左右開工；盤中跌破支一、支二各通知一次，'
+        '收盤站回那條線以上才會重新盯。')
 
 
 def main():
