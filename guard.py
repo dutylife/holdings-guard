@@ -278,9 +278,9 @@ class Guard:
         self.tg = tg
 
     # ---- 支撐壓力 ----
-    def calc_levels(self, code, before):
-        h = self.st['holdings'][code]
-        bars = daily_bars(code, h['market'], before)
+    def calc_levels(self, code, before, market=None):
+        market = market or self.st['holdings'][code]['market']
+        bars = daily_bars(code, market, before)
         return levels.compute_levels(bars) if bars is not None else None
 
     def refresh_levels(self, today):
@@ -334,8 +334,13 @@ class Guard:
         m = re.match(r'^(賣出|賣掉|賣|移除|刪除|刪)\s*(\S+)(?:\s+([\d,]+)\s*(張|股)?)?\s*$', t)
         if m:
             return self.cmd_sell(m.group(2), self._shares(m.group(3), m.group(4)))
-        if t in ('持股', '清單', 'list', '支撐', '支壓'):
+        if t in ('持股', '清單', 'list'):
             return self.cmd_list()
+        if t.lower() in ('說明', 'help', 'start', '?', '？', '指令'):
+            return self.tg.send(HELP)
+        m = re.match(r'^(查詢|查|看)?\s*(\S+)$', t)
+        if m:                                   # 只打代號或名稱：查支撐壓力，不加入持股
+            return self.cmd_query(m.group(2))
         return self.tg.send(HELP)
 
     @staticmethod
@@ -396,6 +401,32 @@ class Guard:
         self.st['alert'].pop(code, None)
         self.tg.send(f'已移除 {code} {h["name"]}，不再盯。')
 
+    def cmd_query(self, token):
+        hit = self._pick(token)
+        if not hit:
+            return
+        code, name, market = hit
+        held = code in self.st['holdings']
+        lv = (self.st['levels'].get(code) if held and self._market_open() else None) \
+            or self._fresh_levels(code, market)
+        q = None
+        try:
+            q = quote(code, market)
+        except RuntimeError:
+            pass
+        lines = [f'🔎 {code} {name}（{MARKET_NAME[market]}）']
+        if q and q.get('price'):
+            lines.append(f'現價 {fmt(q["price"])}')
+        if lv:
+            lines.append(f'支一 {fmt(lv["s1"])}　支二 {fmt(lv["s2"])}')
+            lines.append(f'壓一 {fmt(lv["r1"])}　壓二 {fmt(lv["r2"])}（依 {md(lv["asof"])} 收盤）')
+            if lv.get('guess'):
+                lines.append('※ 有些價位是 ATR 推估（歷史上沒有對應的高低點）')
+        else:
+            lines.append('支撐壓力暫時抓不到')
+        lines.append('（在你的持股裡，盤中會盯）' if held else f'（只是查詢，沒有加入持股；要盯它請傳「買 {code}」）')
+        self.tg.send('\n'.join(lines))
+
     def cmd_list(self):
         hs = self.st['holdings']
         if not hs:
@@ -429,14 +460,14 @@ class Guard:
         n = now_tw()
         return is_trading_day(n.date()) and OPEN <= hm(n) < END
 
-    def _fresh_levels(self, code):
+    def _fresh_levels(self, code, market=None):
         """盤中用今天早上那組（昨天收盤）；收盤後連今天的 K 棒一起算（＝明天用的那組）。"""
         n = now_tw()
         before = n.date()
         if not is_trading_day(n.date()) or hm(n) >= END:
             before = n.date() + timedelta(days=1)
         try:
-            return self.calc_levels(code, before)
+            return self.calc_levels(code, before, market)
         except RuntimeError:
             return None
 
@@ -521,7 +552,9 @@ HELP = ('我是持股守門員，可以這樣跟我說：\n'
         '買 3491 100　加入持股（股數可以不寫，也可以寫「2張」）\n'
         '賣 3491 50　賣掉一部分\n'
         '賣 3491　整檔移除\n'
-        '持股　看清單和支撐壓力\n\n'
+        '持股　看清單和支撐壓力\n'
+        '4991 或 環宇　只查這檔的支撐壓力，不加入持股\n'
+        '一則訊息可以打好幾行，一行一個。\n\n'
         '每個交易日 08:45 左右開工；盤中第一次跌破支二會通知你一次，'
         '收盤站回支二以上才會重新盯。')
 

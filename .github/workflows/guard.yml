@@ -9,7 +9,7 @@ on:
     - cron: '37 1 * * 1-5'    # 09:37
     - cron: '7 2 * * 1-5'     # 10:07
     - cron: '41 2 * * 1-5'    # 10:41
-    - cron: '23 * * * *'      # 每小時：收盤後處理 Telegram 指令（買／賣／持股）
+    - cron: '8,23,38,53 * * * *'   # 每 15 分鐘：盤後處理 Telegram 指令（買／賣／持股／查詢）
 
 permissions:
   contents: write             # 要把加密後的 state.enc 存回 repo
