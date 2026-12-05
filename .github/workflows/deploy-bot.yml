@@ -32,6 +32,11 @@ jobs:
           [ -z "$OWNER_ID" ] && miss="$miss TELEGRAM_CHAT_ID"
           if [ -n "$miss" ]; then echo "Secrets 少了：$miss（repo → Settings → Secrets and variables → Actions）"; exit 1; fi
           echo "Secrets 都在"
+      - name: 整理 Account ID（貼成整段網址也能用）
+        run: |
+          ID=$(printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | grep -oiE '[0-9a-f]{32}' | head -1)
+          if [ -z "$ID" ]; then echo "CLOUDFLARE_ACCOUNT_ID 裡找不到 32 碼的帳戶 ID"; exit 1; fi
+          echo "CLOUDFLARE_ACCOUNT_ID=$ID" >> "$GITHUB_ENV"
       - name: 準備成員名單和網址
         id: cf
         run: python3 cf_setup.py prepare
