@@ -7,6 +7,7 @@
 import json
 import os
 import random
+import re
 import string
 import sys
 import urllib.error
@@ -79,8 +80,36 @@ def prepare():
     output('sub', sub)
 
 
+def bot_token():
+    """去掉空白、換行、前面多打的 bot。"""
+    t = re.sub(r'\s+', '', os.environ.get('BOT_TOKEN', ''))
+    if t.lower().startswith('bot') and t[3:4].isdigit():
+        t = t[3:]
+    return t
+
+
+def checkbot():
+    """問 Telegram 這串 token 是哪個機器人的（只印機器人帳號，不印 token）。"""
+    t = bot_token()
+    ok_shape = bool(re.fullmatch(r'\d{6,12}:[A-Za-z0-9_-]{30,40}', t))
+    print(f'LEVELS_BOT_TOKEN：長度 {len(t)}，格式{"看起來正常" if ok_shape else "不對（應該是：一串數字＋冒號＋約 35 個英數字）"}')
+    try:
+        with urllib.request.urlopen(f'https://api.telegram.org/bot{t}/getMe', timeout=30) as r:
+            me = json.loads(r.read()).get('result') or {}
+        print(f'這串 token 屬於：@{me.get("username")}')
+    except urllib.error.HTTPError as e:
+        print(f'Telegram 不認得這串 token（HTTP {e.code}）→ 請到 BotFather 重新複製 dutylife_sr_bot 的 token，'
+              '在 GitHub Secrets 按 LEVELS_BOT_TOKEN 右邊的鉛筆更新')
+        sys.exit(1)
+
+
+def secrets_json(secret):
+    print(json.dumps({'BOT_TOKEN': bot_token(), 'OWNER_ID': os.environ['OWNER_ID'].strip(),
+                      'WEBHOOK_SECRET': secret}))
+
+
 def webhook(url, secret):
-    token = os.environ['BOT_TOKEN'].strip()
+    token = bot_token()
     body = {'url': url, 'secret_token': secret, 'allowed_updates': ['message'], 'drop_pending_updates': True}
     req = urllib.request.Request(f'https://api.telegram.org/bot{token}/setWebhook', method='POST',
                                  data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
@@ -109,3 +138,7 @@ if __name__ == '__main__':
         prepare()
     elif sys.argv[1] == 'webhook':
         webhook(sys.argv[2], sys.argv[3])
+    elif sys.argv[1] == 'checkbot':
+        checkbot()
+    elif sys.argv[1] == 'secrets':
+        secrets_json(sys.argv[2])

@@ -32,6 +32,7 @@ jobs:
           [ -z "$OWNER_ID" ] && miss="$miss TELEGRAM_CHAT_ID"
           if [ -n "$miss" ]; then echo "Secrets 少了：$miss（repo → Settings → Secrets and variables → Actions）"; exit 1; fi
           echo "Secrets 都在"
+          python3 cf_setup.py checkbot
       - name: 整理 Account ID（貼成整段網址也能用）
         run: |
           ID=$(printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | grep -oiE '[0-9a-f]{32}' | head -1)
@@ -48,12 +49,7 @@ jobs:
         run: |
           SECRET=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
           echo "::add-mask::$SECRET"
-          python3 - "$SECRET" > secrets.json <<'PY'
-          import json, os, sys
-          print(json.dumps({'BOT_TOKEN': os.environ['BOT_TOKEN'].strip(),
-                            'OWNER_ID': os.environ['OWNER_ID'].strip(),
-                            'WEBHOOK_SECRET': sys.argv[1]}))
-          PY
+          python3 cf_setup.py secrets "$SECRET" > secrets.json
           npx -y wrangler@4 secret bulk secrets.json
           rm -f secrets.json
           python3 cf_setup.py webhook "https://tidewise-levels.${{ steps.cf.outputs.sub }}.workers.dev/telegram" "$SECRET"
