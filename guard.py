@@ -312,8 +312,9 @@ class Guard:
             if chat != CHAT:                 # 只聽主人的
                 continue
             text = (msg.get('text') or '').strip()
-            if text:
-                self.command(text)
+            lines = [x.strip() for x in text.splitlines() if x.strip()]
+            for line in lines[:30]:            # 一則訊息可以好幾行：一行一個指令
+                self.command(line)
                 handled += 1
         if ups:
             self.store.save()               # 馬上存，避免同一個指令做兩次
