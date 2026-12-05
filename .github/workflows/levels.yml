@@ -28,7 +28,7 @@ jobs:
       - run: pip install -q -r requirements.txt
       - name: 拿上一份表
         run: |
-          if git fetch -q --depth 1 origin table 2>/dev/null; then git show origin/table:levels.json > prev.json; else echo '{}' > prev.json; fi
+          if git fetch -q --depth 1 origin table 2>/dev/null; then git show FETCH_HEAD:levels.json > prev.json; else echo '{}' > prev.json; fi
       - name: 算全部股票的支撐壓力
         run: python build_table.py out/levels.json prev.json
       - name: 發布到 table 分支

@@ -1,0 +1,8 @@
+name = "tidewise-levels"
+main = "index.js"
+compatibility_date = "2025-06-01"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "MEMBERS"
+id = "__KV_ID__"

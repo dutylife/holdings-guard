@@ -84,10 +84,13 @@ def main():
         except ValueError:
             prev = {}
     session = latest_session(G.now_tw())
+    lagging = sum(1 for r in prev.get('s', {}).values() if r[7] < session.isoformat())
     if prev.get('date') == session.isoformat() and len(prev.get('s', {})) > 1000 \
-            and os.environ.get('FORCE') != '1':
+            and lagging < 100 and os.environ.get('FORCE') != '1':
         G.log(f'表已經是 {session} 收盤的，不用重算')
         return
+    if prev.get('date') == session.isoformat():
+        G.log(f'上一份表有 {lagging} 檔還停在更早的日期，再算一次')
     universe = dict(G.stock_lists())
     for code, v in etf_list().items():
         universe.setdefault(code, v)

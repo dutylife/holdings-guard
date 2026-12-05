@@ -1,0 +1,54 @@
+name: 部署查詢機器人
+
+on:
+  workflow_dispatch:          # 第一次設定好 Secrets 後按一次 Run workflow；之後改程式再按
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: worker
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      BOT_TOKEN: ${{ secrets.LEVELS_BOT_TOKEN }}
+      OWNER_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: 檢查 Secrets
+        run: |
+          miss=""
+          [ -z "$CLOUDFLARE_API_TOKEN" ] && miss="$miss CLOUDFLARE_API_TOKEN"
+          [ -z "$CLOUDFLARE_ACCOUNT_ID" ] && miss="$miss CLOUDFLARE_ACCOUNT_ID"
+          [ -z "$BOT_TOKEN" ] && miss="$miss LEVELS_BOT_TOKEN"
+          [ -z "$OWNER_ID" ] && miss="$miss TELEGRAM_CHAT_ID"
+          if [ -n "$miss" ]; then echo "Secrets 少了：$miss（repo → Settings → Secrets and variables → Actions）"; exit 1; fi
+          echo "Secrets 都在"
+      - name: 準備成員名單和網址
+        id: cf
+        run: python3 cf_setup.py prepare
+      - name: 部署到 Cloudflare
+        run: |
+          sed -i "s/__KV_ID__/${{ steps.cf.outputs.kv }}/" wrangler.toml
+          npx -y wrangler@4 deploy
+      - name: 放金鑰、接上 Telegram
+        run: |
+          SECRET=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
+          echo "::add-mask::$SECRET"
+          python3 - "$SECRET" > secrets.json <<'PY'
+          import json, os, sys
+          print(json.dumps({'BOT_TOKEN': os.environ['BOT_TOKEN'].strip(),
+                            'OWNER_ID': os.environ['OWNER_ID'].strip(),
+                            'WEBHOOK_SECRET': sys.argv[1]}))
+          PY
+          npx -y wrangler@4 secret bulk secrets.json
+          rm -f secrets.json
+          python3 cf_setup.py webhook "https://tidewise-levels.${{ steps.cf.outputs.sub }}.workers.dev/telegram" "$SECRET"
