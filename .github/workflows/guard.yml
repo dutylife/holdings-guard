@@ -2,6 +2,11 @@ name: 持股守門員
 
 on:
   workflow_dispatch:          # cron-job.org 每個交易日 08:45 叫這個；也可以在 Actions 手動按 Run workflow
+    inputs:
+      kick_table:
+        description: '只叫「全市場支撐壓力表」（測試用）'
+        type: boolean
+        default: false
   schedule:                   # 備援（GitHub 排程常常會晚到，所以多放幾個；時間是 UTC，台灣要 +8）
     - cron: '31 0 * * 1-5'    # 台灣 08:31
     - cron: '52 0 * * 1-5'    # 08:52
@@ -13,6 +18,7 @@ on:
 
 permissions:
   contents: write             # 要把加密後的 state.enc 存回 repo
+  actions: write              # 收盤後 14:05 叫「全市場支撐壓力表」
 
 concurrency:                  # 同一時間只跑一個；盤中那個在跑，其他的排隊（盤後才處理）
   group: guard
@@ -21,7 +27,7 @@ concurrency:                  # 同一時間只跑一個；盤中那個在跑，
 jobs:
   guard:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -39,3 +45,5 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           HOLDINGS_KEY: ${{ secrets.HOLDINGS_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KICK_TABLE: ${{ inputs.kick_table }}

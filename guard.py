@@ -51,6 +51,7 @@ WAKE = (8, 30)        # 08:30 以後被叫起來才開工（cron-job.org 08:45 �
 OPEN = (9, 0)
 END = (13, 36)        # 13:30 收盤，多等幾分鐘拿最後一筆
 QUOTE_EVERY = 60      # 每 60 秒看一次報價
+TABLE_KICK = (14, 5)  # 收盤後這個時間叫「全市場支撐壓力表」（levels.yml）
 SUFFIX = {'TW': '.TW', 'TWO': '.TWO'}
 MARKET_NAME = {'TW': '上市', 'TWO': '上櫃'}
 
@@ -292,6 +293,26 @@ def status_line(lv, q):
     return '今天還沒碰到支一'
 
 
+def kick_table():
+    """用這次執行自帶的 GITHUB_TOKEN 叫 levels.yml，cron-job.org 就不用再設第二個排程。"""
+    token = os.environ.get('GITHUB_TOKEN', '')
+    repo = os.environ.get('GITHUB_REPOSITORY', '')
+    if not token or not repo:
+        log('沒有 GITHUB_TOKEN，跳過叫全市場支撐壓力表')
+        return False
+    try:
+        r = requests.post(f'https://api.github.com/repos/{repo}/actions/workflows/levels.yml/dispatches',
+                          json={'ref': 'main'}, timeout=20,
+                          headers={'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json',
+                                   'X-GitHub-Api-Version': '2022-11-28'})
+        ok = r.status_code == 204
+        log('已叫全市場支撐壓力表' if ok else f'叫全市場支撐壓力表失敗（HTTP {r.status_code}）')
+        return ok
+    except Exception as e:
+        log(f'叫全市場支撐壓力表失敗（{type(e).__name__}）')
+        return False
+
+
 # ───────────────────────── 守門員本體 ─────────────────────────
 class Guard:
     def __init__(self, store, tg):
@@ -328,7 +349,10 @@ class Guard:
 
     # ---- Telegram 指令 ----
     def handle_updates(self, wait=0):
+        t0 = time.time()
         ups = self.tg.updates(self.st['tg_offset'], wait)
+        if wait and not ups and time.time() - t0 < 2:
+            time.sleep(min(wait, 10))          # Telegram 連不上時別狂打
         handled = others = 0
         for u in ups:
             self.st['tg_offset'] = max(self.st['tg_offset'], int(u.get('update_id', 0)) + 1)
@@ -594,6 +618,13 @@ class Guard:
         self.st['done'] = today.isoformat()
         self.st['done_at'] = int(time.time())
         self.store.save()
+        log('收盤')
+        # 收盤後多等到 14:05（期間照樣回指令），再叫全市場支撐壓力表；一天只叫一次
+        while hm(now_tw()) < TABLE_KICK:
+            self.handle_updates(wait=50)
+        if self.st.get('table_kick') != today.isoformat() and kick_table():
+            self.st['table_kick'] = today.isoformat()
+            self.store.save()
         log('收工')
 
 
@@ -622,6 +653,9 @@ def main():
         tg.send('HOLDINGS_KEY 換過了，舊的持股清單讀不到。請重新傳「買 代號 股數」。')
         store.save()
 
+    if os.environ.get('KICK_TABLE') == 'true':      # 測試用：只叫全市場表
+        kick_table()
+        return
     guard.handle_updates()
     n = now_tw()
     today = n.date()
