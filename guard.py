@@ -56,6 +56,9 @@ HOT_EVERY = 15        # 有持股鎖漲停時，改成每 15 秒看一次（漲�
 RELOCK_SECS = 30      # 打開後要再鎖住超過 30 秒，之後又打開才會再通知
 MAX_LU_ALERTS = 5     # 漲停打開每檔每天最多通知幾次
 TABLE_KICK = (14, 5)  # 收盤後這個時間叫「全市場支撐壓力表」（levels.yml）
+# 收盤後的出場提醒（12/09 回測 2,954 個 ▲：這兩條加上跌破支二，平均少虧最多、抱最短）
+BIG_VOL = 2.0         # 🟠 爆量收黑：今天量 ≥ 前 20 日均量 2 倍、收黑、而且比買進那天收盤高 → 先賣一半
+WAIT_DAYS = 5         # ⏳ 買進後的最高點之後，連續 5 個交易日沒創新高 → 考慮抽出資金
 SUFFIX = {'TW': '.TW', 'TWO': '.TWO'}
 MARKET_NAME = {'TW': '上市', 'TWO': '上櫃'}
 
@@ -209,7 +212,8 @@ def daily_bars(code, market, before):
         d = datetime.fromtimestamp(stamp, TW).date()
         if d >= before:
             continue
-        rows.append({'date': d.isoformat(), **vals})
+        vol = (q.get('volume') or [None] * len(ts))[i]
+        rows.append({'date': d.isoformat(), **vals, 'volume': float(vol or 0)})
     return pd.DataFrame(rows) if rows else None
 
 
@@ -404,6 +408,9 @@ class Guard:
         t = text.replace('　', ' ').translate(str.maketrans('０１２３４５６７８９，', '0123456789,')).strip()
         if t.startswith('/'):
             t = t[1:]
+        m = re.match(r'^(買進日|買入日|進場日)\s*(\S+)\s+(\d{1,2})\s*[/／\-.月]\s*(\d{1,2})日?\s*$', t)
+        if m:
+            return self.cmd_since(m.group(2), int(m.group(3)), int(m.group(4)))
         m = re.match(r'^(買進|買入|買|加入|加)\s*(\S+)(?:\s+([\d,]+)\s*(張|股)?)?\s*$', t)
         if m:
             return self.cmd_buy(m.group(2), self._shares(m.group(3), m.group(4)))
@@ -447,14 +454,15 @@ class Guard:
                 h['shares'] = (h.get('shares') or 0) + shares
             head = f'已更新 {code} {h["name"]}'
         else:
-            self.st['holdings'][code] = h = {'name': name, 'market': market, 'shares': shares}
-            head = f'已加入 {code} {name}'
+            self.st['holdings'][code] = h = {'name': name, 'market': market, 'shares': shares,
+                                             'since': now_tw().date().isoformat()}
+            head = f'已加入 {code} {name}（買進日 {md(h["since"])}）'
         lv = self._fresh_levels(code)
         lines = [head + (f'｜{h["shares"]:,} 股' if h.get('shares') else '')]
         if lv:
             self.st['levels'][code] = lv
             lines.append(f'支一 {fmt(lv["s1"])}　支二 {fmt(lv["s2"])}（依 {md(lv["asof"])} 收盤）')
-            lines.append('盤中跌破支一、支二會各通知你一次。')
+            lines.append('盤中跌破支一、支二會各通知你一次；收盤後會看🟠爆量收黑、⏳5天沒創新高。')
         else:
             lines.append('現在抓不到它的日 K，明天早上開工會再算支撐。')
         self.tg.send('\n'.join(lines))
@@ -476,6 +484,73 @@ class Guard:
         self.st['levels'].pop(code, None)
         self.st['alerts'].pop(code, None)
         self.tg.send(f'已移除 {code} {h["name"]}，不再盯。')
+
+    def cmd_since(self, token, month, day):
+        t = token.strip().upper()
+        code = t if t in self.st['holdings'] else next(
+            (c for c, h in self.st['holdings'].items() if h['name'] == token.strip()), None)
+        if not code:
+            return self.tg.send(f'持股裡沒有「{token}」。先傳「買 {token}」加入。')
+        today = now_tw().date()
+        try:
+            d = today.replace(month=month, day=day)
+        except ValueError:
+            return self.tg.send('日期看不懂，請用「買進日 3661 12/3」這樣的寫法。')
+        if d > today:
+            d = d.replace(year=d.year - 1)
+        h = self.st['holdings'][code]
+        h['since'] = d.isoformat()
+        for k in ('since_auto', 'orange', 'wait_peak'):
+            h.pop(k, None)
+        self.tg.send(f'已設定 {code} {h["name"]} 買進日 {md(h["since"])}。\n收盤後的🟠爆量收黑、⏳{WAIT_DAYS}天沒創新高從這天開始算。')
+
+    def close_check(self, today):
+        """收盤後（14:05）看每檔持股的日 K：
+        🟠 爆量收黑：量 ≥ 前 20 日均量 2 倍、收盤低於開盤、而且還比買進那天收盤高 → 回測是先賣一半
+        ⏳ 買進後的最高點之後，連續 WAIT_DAYS 個交易日沒創新高 → 回測是抽出資金
+        兩種都是每一波只通知一次（⏳ 創了新高、又停 5 天才會再通知）。"""
+        sent = 0
+        for code, h in list(self.st['holdings'].items()):
+            if not h.get('since'):
+                h['since'] = today.isoformat()
+                h['since_auto'] = True
+            try:
+                bars = daily_bars(code, h['market'], today + timedelta(days=1))
+            except RuntimeError:
+                continue
+            if bars is None or bars.empty or bars['date'].iloc[-1] != today.isoformat():
+                continue                                    # 今天的日 K 還沒出來
+            d = bars[bars['volume'] > 0].reset_index(drop=True)
+            after = d[d['date'] >= h['since']].reset_index(drop=True)
+            if after.empty or len(d) < 21:
+                continue
+            row = d.iloc[-1]
+            entry = float(after['close'].iloc[0])           # 買進那天收盤（當作買進價）
+            v20 = float(d['volume'].iloc[-21:-1].mean())
+            pct = (row['close'] / entry - 1) * 100
+            if (not h.get('orange') and v20 > 0 and row['volume'] >= BIG_VOL * v20
+                    and row['close'] < row['open'] and row['close'] > entry):
+                h['orange'] = today.isoformat()
+                self.tg.send(f'🟠 爆量收黑｜{code} {h["name"]}\n'
+                             f'今天 {row["volume"] / 1000:,.0f} 張，是 20 日均量 {row["volume"] / v20:.1f} 倍；'
+                             f'開 {fmt(row["open"])} 收 {fmt(row["close"])}\n'
+                             f'比買進那天收盤 {fmt(entry)} 還高 {pct:+.1f}%\n'
+                             f'回測：這種日子先賣一半，剩下的照支二／{WAIT_DAYS}天沒創新高處理。')
+                sent += 1
+            k = int(after['high'].to_numpy().argmax())
+            peak_date = after['date'].iloc[k]
+            waited = len(after) - 1 - k
+            if waited >= WAIT_DAYS and h.get('wait_peak') != peak_date:
+                h['wait_peak'] = peak_date
+                self.tg.send(f'⏳ {WAIT_DAYS} 天沒創新高｜{code} {h["name"]}\n'
+                             f'買進（{md(h["since"])}）後最高 {fmt(after["high"].iloc[k])}（{md(peak_date)}），'
+                             f'之後 {waited} 個交易日都沒過\n'
+                             f'收盤 {fmt(row["close"])}，比買進那天收盤 {pct:+.1f}%\n'
+                             f'回測：卡著不動時這裡抽出資金，比一直抱著少虧。'
+                             + ('\n（這檔原本沒有記買進日，是從守門員第一次看到它那天算；要改傳「買進日 '
+                                f'{code} 月/日」）' if h.get('since_auto') else ''))
+                sent += 1
+        log(f'收盤檢查：通知 {sent} 則')
 
     def cmd_query(self, token):
         hit = self._pick(token)
@@ -509,12 +584,17 @@ class Guard:
             except RuntimeError:
                 pass
             lines.append('')
-            lines.append(f'{code} {h["name"]}' + (f'　{h["shares"]:,} 股' if h.get('shares') else ''))
+            lines.append(f'{code} {h["name"]}' + (f'　{h["shares"]:,} 股' if h.get('shares') else '')
+                         + (f'　買進 {md(h["since"])}' if h.get('since') else ''))
             lines += self._price_lines(lv, q, '  ')
             for key, label in (('s1', '支一'), ('s2', '支二')):
                 rec = (self.st['alerts'].get(code) or {}).get(key)
                 if rec:
                     lines.append(f'  ⚠️ {md(rec["date"])} 已通知跌破{label} {fmt(rec["level"])}；收盤站回才會再盯')
+            if h.get('orange'):
+                lines.append(f'  🟠 {md(h["orange"])} 已通知爆量收黑')
+            if h.get('wait_peak'):
+                lines.append(f'  ⏳ 已通知 {WAIT_DAYS} 天沒創新高（最高在 {md(h["wait_peak"])}）')
         self.tg.send('\n'.join(lines))
 
     def _price_lines(self, lv, q, pad):
@@ -693,6 +773,13 @@ class Guard:
         # 收盤後多等到 14:05（期間照樣回指令），再叫全市場支撐壓力表；一天只叫一次
         while hm(now_tw()) < TABLE_KICK:
             self.handle_updates(wait=50)
+        if self.st.get('close_check') != today.isoformat():
+            try:
+                self.close_check(today)
+            except Exception as e:                      # 出錯也不能影響下面叫全市場表
+                log(f'收盤檢查出錯：{type(e).__name__}')
+            self.st['close_check'] = today.isoformat()
+            self.store.save()
         if self.st.get('table_kick') != today.isoformat() and kick_table():
             self.st['table_kick'] = today.isoformat()
             self.store.save()
@@ -706,9 +793,12 @@ HELP = ('我是持股守門員，可以這樣跟我說：\n'
         '持股　看清單和支撐壓力\n'
         '2330 或 台積　只查這檔的支撐壓力，不加入持股（盤中幾秒就回，'
         '還會告訴你今天有沒有跌破支一又站回）\n'
+        '買進日 3661 12/3　改買進日（收盤提醒從這天算）\n'
         '一則訊息可以打好幾行，一行一個。\n\n'
         '每個交易日 08:45 左右開工；盤中跌破支一、支二各通知一次，漲停被打開也會馬上通知，'
-        '收盤站回那條線以上才會重新盯。')
+        '收盤站回那條線以上才會重新盯。\n'
+        '收盤後（14:05）：🟠 爆量收黑（量是 20 日均量 2 倍、收黑、還在賺）→ 回測是先賣一半；'
+        f'⏳ 買進後的最高點之後 {WAIT_DAYS} 個交易日沒創新高 → 回測是抽出資金。')
 
 
 def main():
