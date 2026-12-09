@@ -116,13 +116,18 @@ def webhook(url, secret):
     body = {'url': url, 'secret_token': secret, 'allowed_updates': ['message'], 'drop_pending_updates': True}
     req = urllib.request.Request(f'https://api.telegram.org/bot{token}/setWebhook', method='POST',
                                  data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            res = json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        res = {'ok': False, 'description': f'HTTP {e.code}（多半是 LEVELS_BOT_TOKEN 貼錯）'}
-    except Exception as e:
-        res = {'ok': False, 'description': type(e).__name__}
+    import time
+    for attempt in range(5):          # 網路偶爾不通：重試，不然 Worker 拿到新密碼、Telegram 還是舊的，機器人會不回話
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                res = json.loads(r.read())
+            break
+        except urllib.error.HTTPError as e:
+            res = {'ok': False, 'description': f'HTTP {e.code}（多半是 LEVELS_BOT_TOKEN 貼錯）'}
+            break
+        except Exception as e:
+            res = {'ok': False, 'description': type(e).__name__}
+            time.sleep(5 * (attempt + 1))
     if not res.get('ok'):
         print('Telegram 設定失敗：' + str(res.get('description')))
         sys.exit(1)
