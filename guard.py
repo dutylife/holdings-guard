@@ -53,6 +53,8 @@ OPEN = (9, 0)
 END = (13, 36)        # 13:30 收盤，多等幾分鐘拿最後一筆
 QUOTE_EVERY = 60      # 每 60 秒看一次報價
 HOT_EVERY = 15        # 有持股鎖漲停時，改成每 15 秒看一次（漲停一打開就能快點通知）
+RELOCK_SECS = 30      # 打開後要再鎖住超過 30 秒，之後又打開才會再通知
+MAX_LU_ALERTS = 5     # 漲停打開每檔每天最多通知幾次
 TABLE_KICK = (14, 5)  # 收盤後這個時間叫「全市場支撐壓力表」（levels.yml）
 SUFFIX = {'TW': '.TW', 'TWO': '.TWO'}
 MARKET_NAME = {'TW': '上市', 'TWO': '上櫃'}
@@ -596,26 +598,43 @@ class Guard:
         return tried, ok, traded
 
     def _limit_check(self, code, h, q, lv, today):
-        """今天碰過漲停、現價又掉下來＝漲停打開，馬上通知（每檔每天一次）。"""
+        """今天碰過漲停、現價又掉下來＝漲停打開，馬上通知。
+        打開之後如果又鎖回漲停超過 30 秒、再被打開，會再通知（每檔每天最多 5 次）。"""
         prev = q.get('prev') or lv.get('close')
         if not prev or not q.get('high') or not q.get('price'):
             return
         lim = limit_up(prev, etf=code.startswith('00'))
+        iso = today.isoformat()
+        book = {c: r for c, r in (self.st.get('lu') or {}).items() if r.get('d') == iso}
+        rec = book.get(code) or {'d': iso, 'n': 1 if (self.st.get('lu_open') or {}).get(code) == iso else 0,
+                                 'armed': False, 'since': 0}
         touched = q['high'] >= lim - 1e-6
-        if touched and q['price'] >= lim - 1e-6:
+        locked = touched and q['price'] >= lim - 1e-6
+        now = time.time()
+        fire = False
+        if locked:
             self.hot.add(code)                 # 鎖漲停中：看快一點
+            rec['since'] = rec['since'] or now
+            if rec['n'] and not rec['armed'] and now - rec['since'] >= RELOCK_SECS:
+                rec['armed'] = True            # 又鎖住超過 30 秒：下次打開要再通知
+        else:
+            self.hot.discard(code)
+            rec['since'] = 0
+            fire = touched and (rec['n'] == 0 or rec['armed']) and rec['n'] < MAX_LU_ALERTS
+        if fire:
+            rec['n'] += 1
+            rec['armed'] = False
+        book[code] = rec
+        self.st['lu'] = book
+        if not fire:
             return
-        self.hot.discard(code)
-        done = self.st.get('lu_open') or {}
-        if not touched or done.get(code) == today.isoformat():
-            return
-        self.st['lu_open'] = {c: d for c, d in done.items() if d == today.isoformat()}
-        self.st['lu_open'][code] = today.isoformat()
+        last = rec['n'] >= MAX_LU_ALERTS
         self.tg.send('\n'.join([
-            f'🔓 漲停打開｜{code} {h["name"]}',
+            f'🔓 漲停打開{'' if rec['n'] == 1 else '（第 ' + str(rec['n']) + ' 次）'}｜{code} {h["name"]}',
             f'漲停 {fmt(lim)} → 現價 {fmt(q["price"])}（{(q["price"] / lim - 1) * 100:+.1f}%）',
             f'支一 {fmt(lv.get("s1"))}　昨收 {fmt(prev)}',
-            '今天不再通知這檔的漲停打開。']))
+            f'今天這檔已通知 {MAX_LU_ALERTS} 次，不再通知漲停打開。' if last
+            else f'再鎖回漲停超過 {RELOCK_SECS} 秒後又打開，會再通知。']))
         self.store.save()
         log('發出 1 則漲停打開通知')
 
