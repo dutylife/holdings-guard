@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_FLOOR, Decimal
 
 import pandas as pd
 import requests
@@ -51,6 +52,7 @@ WAKE = (8, 30)        # 08:30 以後被叫起來才開工（cron-job.org 08:45 �
 OPEN = (9, 0)
 END = (13, 36)        # 13:30 收盤，多等幾分鐘拿最後一筆
 QUOTE_EVERY = 60      # 每 60 秒看一次報價
+HOT_EVERY = 15        # 有持股鎖漲停時，改成每 15 秒看一次（漲停一打開就能快點通知）
 TABLE_KICK = (14, 5)  # 收盤後這個時間叫「全市場支撐壓力表」（levels.yml）
 SUFFIX = {'TW': '.TW', 'TWO': '.TWO'}
 MARKET_NAME = {'TW': '上市', 'TWO': '上櫃'}
@@ -218,13 +220,35 @@ def quote(code, market):
     q = (res.get('indicators') or {}).get('quote', [{}])[0]
     lows = [x for x in (q.get('low') or []) if x is not None and x > 0]
     closes = [x for x in (q.get('close') or []) if x is not None and x > 0]
+    highs = [x for x in (q.get('high') or []) if x is not None and x > 0]
     price = meta.get('regularMarketPrice') or (closes[-1] if closes else None)
     low = meta.get('regularMarketDayLow') or None
     if lows:
         low = min(lows + ([low] if low else []))
+    high = meta.get('regularMarketDayHigh') or None
+    if highs:
+        high = max(highs + ([high] if high else []))
+    prev = meta.get('chartPreviousClose') or meta.get('previousClose') or meta.get('regularMarketPreviousClose')
     stamp = meta.get('regularMarketTime')
     day = datetime.fromtimestamp(stamp, TW).date() if stamp else None
-    return {'price': price, 'low': low, 'day': day}
+    return {'price': price, 'low': low, 'high': high, 'prev': prev, 'day': day}
+
+
+def tick_size(p, etf=False):
+    """台股升降單位（股票／ETF）。"""
+    if etf:
+        return Decimal('0.01') if p < 50 else Decimal('0.05')
+    for bound, t in ((10, '0.01'), (50, '0.05'), (100, '0.1'), (500, '0.5'), (1000, '1')):
+        if p < bound:
+            return Decimal(t)
+    return Decimal('5')
+
+
+def limit_up(prev, etf=False):
+    """漲停價＝昨收 × 1.1，往下取到合法的升降單位。"""
+    raw = Decimal(str(prev)) * Decimal('1.1')
+    t = tick_size(raw, etf)
+    return float((raw / t).to_integral_value(rounding=ROUND_FLOOR) * t)
 
 
 _LISTS = None
@@ -319,6 +343,7 @@ class Guard:
         self.store = store
         self.st = store.st
         self.tg = tg
+        self.hot = set()           # 現在鎖漲停的持股
 
     # ---- 支撐壓力 ----
     def calc_levels(self, code, before, market=None):
@@ -544,6 +569,7 @@ class Guard:
             if not q or q.get('day') != today or not q.get('low'):
                 continue
             traded += 1
+            self._limit_check(code, h, q, lv, today)
             al = self.st['alerts'].get(code) or {}
             low, s1, s2 = q['low'], lv.get('s1'), lv.get('s2')
             rec = lambda lvl: {'level': lvl, 'date': today.isoformat(), 'low': low}
@@ -568,6 +594,30 @@ class Guard:
             self.store.save()
             log('發出 1 則跌破通知')
         return tried, ok, traded
+
+    def _limit_check(self, code, h, q, lv, today):
+        """今天碰過漲停、現價又掉下來＝漲停打開，馬上通知（每檔每天一次）。"""
+        prev = q.get('prev') or lv.get('close')
+        if not prev or not q.get('high') or not q.get('price'):
+            return
+        lim = limit_up(prev, etf=code.startswith('00'))
+        touched = q['high'] >= lim - 1e-6
+        if touched and q['price'] >= lim - 1e-6:
+            self.hot.add(code)                 # 鎖漲停中：看快一點
+            return
+        self.hot.discard(code)
+        done = self.st.get('lu_open') or {}
+        if not touched or done.get(code) == today.isoformat():
+            return
+        self.st['lu_open'] = {c: d for c, d in done.items() if d == today.isoformat()}
+        self.st['lu_open'][code] = today.isoformat()
+        self.tg.send('\n'.join([
+            f'🔓 漲停打開｜{code} {h["name"]}',
+            f'漲停 {fmt(lim)} → 現價 {fmt(q["price"])}（{(q["price"] / lim - 1) * 100:+.1f}%）',
+            f'支一 {fmt(lv.get("s1"))}　昨收 {fmt(prev)}',
+            '今天不再通知這檔的漲停打開。']))
+        self.store.save()
+        log('發出 1 則漲停打開通知')
 
     def run_day(self, today):
         if self.st['levels_for'] != today.isoformat():
@@ -601,7 +651,8 @@ class Guard:
             n = now_tw()
             if hm(n) >= END:
                 break
-            if hm(n) >= OPEN and time.time() - last_quote >= QUOTE_EVERY:
+            every = HOT_EVERY if self.hot else QUOTE_EVERY
+            if hm(n) >= OPEN and time.time() - last_quote >= every:
                 last_quote = time.time()
                 tried, ok, traded = self.check_quotes(today)
                 fails = fails + 1 if tried and not ok else 0
@@ -613,7 +664,8 @@ class Guard:
                     self.tg.send('09:20 還沒有任何成交，看起來今天休市，先收工。', silent=True)
                     break
             # 用 Telegram 長輪詢當作等待：有指令馬上回，沒有就等到下一次看報價
-            wait = QUOTE_EVERY - (time.time() - last_quote) if hm(n) >= OPEN else 50
+            every = HOT_EVERY if self.hot else QUOTE_EVERY
+            wait = every - (time.time() - last_quote) if hm(n) >= OPEN else 50
             self.handle_updates(wait=int(max(1, min(50, wait))))
         self.st['done'] = today.isoformat()
         self.st['done_at'] = int(time.time())
@@ -636,7 +688,7 @@ HELP = ('我是持股守門員，可以這樣跟我說：\n'
         '2330 或 台積　只查這檔的支撐壓力，不加入持股（盤中幾秒就回，'
         '還會告訴你今天有沒有跌破支一又站回）\n'
         '一則訊息可以打好幾行，一行一個。\n\n'
-        '每個交易日 08:45 左右開工；盤中跌破支一、支二各通知一次，'
+        '每個交易日 08:45 左右開工；盤中跌破支一、支二各通知一次，漲停被打開也會馬上通知，'
         '收盤站回那條線以上才會重新盯。')
 
 
