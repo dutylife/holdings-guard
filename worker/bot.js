@@ -46,6 +46,9 @@ function fmt(v) {
   if (Math.abs(n - Math.round(n)) < 1e-6) return Math.round(n).toLocaleString('en-US');
   return n.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 }
+// 股票名稱連到 CMoney「籌碼K線」（手機有裝 App 會直接打開，跟 DipHunter 用同一個網址）
+const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const chipLink = (code, name) => `<a href="https://www.cmoney.tw/finance/${encodeURIComponent(code)}/f00025">${esc(name)}</a>`;
 const md = (iso) => `${Number(iso.slice(5, 7))}/${Number(iso.slice(8, 10))}`;
 const norm = (s) => s.replace(/　/g, ' ')
   .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFF10 + 48)).trim();
@@ -122,10 +125,12 @@ function statusLine(lv, q) {
   return '今天還沒碰到支一';
 }
 
+// 回傳 Telegram HTML（parse_mode: 'HTML'）：名稱是籌碼K線連結，其他文字都跳脫
 async function card(t, code, opt = {}) {
   const [name, market, s1, s2, r1, r2, close, asof] = t.s[code];
   const lv = { s1, s2, r1, r2 };
-  const lines = [`🔎 ${code} ${name}（${MARKET_NAME[market] || market}）`];
+  const head = `🔎 ${esc(code)} ${chipLink(code, name)}（${esc(MARKET_NAME[market] || market)}）`;
+  const lines = [];
   const today = twNow().iso;
   const [q, sum] = await Promise.all([quote(code, market),
     opt.diag ? summaryFor(opt.env, code) : Promise.resolve(null)]);
@@ -148,7 +153,7 @@ async function card(t, code, opt = {}) {
     lines.push('', sum.meta ? `📋 電腦傳上來的資料（${md(sum.meta.asof)}）裡沒有這檔`
       : '📋 還沒收到電腦傳上來的籌碼資料（TIDEWISE UP 設定頁填好上傳密碼，按「立即上傳」）');
   }
-  return lines.join('\n');
+  return [head, ...lines.map(esc)].join('\n');
 }
 
 // ───────────── 個股診斷卡（電腦傳上來的籌碼摘要）─────────────
@@ -309,6 +314,8 @@ async function handle(update, env) {
   const who = [msg.from && msg.from.first_name, msg.from && msg.from.last_name].filter(Boolean).join(' ')
     || (msg.from && msg.from.username) || uid;
   const send = (text) => tg(env, 'sendMessage', { chat_id: msg.chat.id, text, disable_web_page_preview: true });
+  const sendHtml = (html) => tg(env, 'sendMessage', { chat_id: msg.chat.id, text: html, parse_mode: 'HTML',
+    disable_web_page_preview: true });
   const text = norm(msg.text);
   const owner = uid === String(env.OWNER_ID).trim();
   const member = owner || !!(await env.MEMBERS.get('m:' + uid));
@@ -346,7 +353,7 @@ async function handle(update, env) {
       await send('有好幾檔符合，請改打代號：\n' + hits.map((c) => `${c} ${t.s[c][0]}`).join('\n')
         + (hits.more ? `\n……還有 ${hits.more} 檔，名字打完整一點會更準` : ''));
     }
-    else await send(await card(t, hits[0], { env, diag, owner }));
+    else await sendHtml(await card(t, hits[0], { env, diag, owner }));
   }
 }
 
