@@ -104,8 +104,11 @@ def checkbot():
 
 
 def secrets_json(secret):
-    print(json.dumps({'BOT_TOKEN': bot_token(), 'OWNER_ID': os.environ['OWNER_ID'].strip(),
-                      'WEBHOOK_SECRET': secret}))
+    out = {'BOT_TOKEN': bot_token(), 'OWNER_ID': os.environ['OWNER_ID'].strip(), 'WEBHOOK_SECRET': secret}
+    key = re.sub(r'\s+', '', os.environ.get('SUMMARY_KEY', '')).strip('"\'')
+    if key:
+        out['SUMMARY_KEY'] = key          # 電腦上傳籌碼摘要用（個股診斷卡）
+    print(json.dumps(out))
 
 
 def webhook(url, secret):

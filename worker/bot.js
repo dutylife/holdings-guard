@@ -5,10 +5,14 @@
 // 盤中多一行：現價、今天最低、有沒有跌破支一又站回。
 //
 // 只有「主人」（OWNER_ID）和用邀請碼加入的人能查。
-// 主人指令：設定邀請碼 xxxx／邀請碼／成員／移除 名字或ID／清除成員
+// 主人指令：設定邀請碼 xxxx／邀請碼／成員／移除 名字或ID／清除成員／開放診斷／關閉診斷
+//
+// 個股診斷卡：電腦上的 TIDEWISE UP 每次更新資料後，把每檔的大戶線、千張大戶、法人、借券、▲◆
+// 算好傳到 POST /summary（用 SUMMARY_KEY），存在 KV（sum:代號前兩碼）。查股票時接在支壓下面。
+// 預設只有主人看得到；主人傳「開放診斷」後，加入的朋友也看得到。
 //
 // 需要的設定（部署時由 GitHub Actions 放進去）：
-//   BOT_TOKEN、OWNER_ID、WEBHOOK_SECRET（secrets），MEMBERS（KV）
+//   BOT_TOKEN、OWNER_ID、WEBHOOK_SECRET、SUMMARY_KEY（secrets），MEMBERS（KV）
 
 const TABLE_URL = 'https://raw.githubusercontent.com/dutylife/holdings-guard/table/levels.json';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) TIDEWISE-levels/1.0';
@@ -118,14 +122,17 @@ function statusLine(lv, q) {
   return '今天還沒碰到支一';
 }
 
-async function card(t, code) {
+async function card(t, code, opt = {}) {
   const [name, market, s1, s2, r1, r2, close, asof] = t.s[code];
   const lv = { s1, s2, r1, r2 };
   const lines = [`🔎 ${code} ${name}（${MARKET_NAME[market] || market}）`];
   const today = twNow().iso;
-  const q = await quote(code, market);
+  const [q, sum] = await Promise.all([quote(code, market),
+    opt.diag ? summaryFor(opt.env, code) : Promise.resolve(null)]);
+  let live = null;
   if (q && q.day === today && asof < today && q.price) {
     const open = marketOpen();
+    live = { price: q.price, open };
     lines.push(`${open ? '現價' : '今天收盤'} ${fmt(q.price)}　今天最低 ${fmt(q.low)}`);
     lines.push(`支一 ${fmt(s1)}　支二 ${fmt(s2)}`);
     lines.push(`壓一 ${fmt(r1)}　壓二 ${fmt(r2)}（依 ${md(asof)} 收盤）`);
@@ -136,7 +143,90 @@ async function card(t, code) {
     lines.push(`支一 ${fmt(s1)}　支二 ${fmt(s2)}`);
     lines.push(`壓一 ${fmt(r1)}　壓二 ${fmt(r2)}（依 ${md(asof)} 收盤）`);
   }
+  if (sum && sum.rec) lines.push(...diagLines(sum.rec, live, asof));
+  else if (opt.owner && sum) {
+    lines.push('', sum.meta ? `📋 電腦傳上來的資料（${md(sum.meta.asof)}）裡沒有這檔`
+      : '📋 還沒收到電腦傳上來的籌碼資料（TIDEWISE UP 設定頁填好上傳密碼，按「立即上傳」）');
+  }
   return lines.join('\n');
+}
+
+// ───────────── 個股診斷卡（電腦傳上來的籌碼摘要）─────────────
+const CHECK = (b) => (b ? '✅' : '⚪');
+function sgn(v, unit = '') {
+  if (v === null || v === undefined) return '—';
+  const n = Number(v);
+  return (n > 0 ? '+' : n < 0 ? '−' : '') + fmt(Math.abs(n)) + unit;
+}
+const sgnPct = (v) => (v === null || v === undefined ? '—' : sgn(Math.round(v * 10) / 10, '%'));
+
+async function summaryFor(env, code) {
+  try {
+    const [meta, bucket] = await Promise.all([
+      env.MEMBERS.get('sum:meta', { type: 'json', cacheTtl: 60 }),
+      env.MEMBERS.get('sum:' + code.slice(0, 2), { type: 'json', cacheTtl: 60 }),
+    ]);
+    return { meta, rec: bucket ? bucket[code] || null : null };
+  } catch (e) {
+    console.log('summary read failed', e && e.name);
+    return { meta: null, rec: null };
+  }
+}
+
+// live：{ price, open }（盤中現價或今天收盤）；levelsAsof：支壓表的日期
+function diagLines(rec, live, levelsAsof) {
+  const ok = String(rec.ok || '00000').split('').map((x) => x === '1');
+  const L = ['', `📋 籌碼診斷（依 ${md(rec.d)} 收盤）`];
+  const px = live && live.price ? live.price : rec.c;
+  const pxWord = live && live.price ? (live.open ? '現價' : '今天收盤') : '收盤';
+  if (rec.hc) {
+    const d = (px / rec.hc - 1) * 100;
+    let trend = '';
+    if (rec.hc20) trend = rec.hc > rec.hc20 * 1.005 ? '，往上走' : rec.hc < rec.hc20 * 0.995 ? '，往下走' : '，持平';
+    const where = Math.abs(d) < 0.5 ? `貼近大戶線（${d >= 0 ? '+' : '−'}${Math.abs(d).toFixed(1)}%）`
+      : `在${d >= 0 ? '上方' : '下方'} ${sgnPct(d)}`;
+    L.push(`${CHECK(ok[0])} 大戶線 ${fmt(rec.hc)}${trend}｜${pxWord}${where}`);
+  } else {
+    L.push('⚪ 大戶線：千張大戶資料不夠，算不出來');
+  }
+  if (rec.tr) {
+    const [d, ratio, w1, w4, streak] = rec.tr;
+    L.push(`${CHECK(ok[1])} 千張大戶 ${fmt(ratio)}%｜週 ${sgn(w1)}、4週 ${sgn(w4)}`
+      + `${streak >= 2 ? `，連增 ${streak} 週` : ''}（${md(d)} 集保）`);
+  } else {
+    L.push('⚪ 千張大戶：沒有集保資料');
+  }
+  if (rec.sb) {
+    const [d, bal, chg] = rec.sb;
+    L.push(`${CHECK(ok[2])} 借券 ${fmt(bal)} 張｜5日 ${sgnPct(chg)}${ok[2] ? '，空軍撤退' : ''}`
+      + `${d !== rec.d ? `（${md(d)}）` : ''}`);
+  } else {
+    L.push('⚪ 借券：沒有資料');
+  }
+  const f = rec.f || [];
+  L.push(`${CHECK(ok[3])} 法人 今天 ${sgn(f[0])}、3日 ${sgn(f[1])} 張｜5日 外資 ${sgn(f[3])}、投信 ${sgn(f[4])}`);
+  const lb = rec.lb;
+  L.push(`${CHECK(ok[4])} 近20日有 ▲` + (lb ? `｜上次 ${md(lb[0])}（${lb[1] ? `${lb[1]} 個交易日前` : '當天'}）` : '｜沒有'));
+  const n = ok.filter(Boolean).length;
+  L.push(`◆ 共振加碼條件 ${n}/5${n === 5 ? '（全部符合）' : ''}`);
+  if (rec.sig) {
+    const [kind, d, price] = rec.sig;
+    L.push(`🔔 買訊：${kind === '◆' ? '◆ 共振加碼' : '▲ 初次買訊'} ${md(d)}（${fmt(price)}）`);
+  }
+  if (rec.hc && rec.bx) {
+    const [lo, up, width, trig] = rec.bx;
+    const need = Math.max(trig, rec.hc);
+    if (width > 23) L.push(`▲ 整理區 ${fmt(lo)}～${fmt(up)} 寬 ${fmt(width)}%：波動太大，還不算整理`);
+    else if (rec.c > trig) L.push(`▲ 已經在整理區（${fmt(lo)}～${fmt(up)}）上面`);
+    else if (lb && lb[1] < 4) L.push('▲ 5 個交易日內出過 ▲，先不重複');
+    else {
+      L.push(`▲ 收盤高於 ${fmt(Math.round(need * 100) / 100)} 會出 ▲`
+        + `（整理區 ${fmt(lo)}～${fmt(up)}${need > trig ? '，也要在大戶線上' : ''}）`);
+    }
+  }
+  if (levelsAsof && rec.d < levelsAsof) L.push(`（電腦上的資料停在 ${md(rec.d)}：開電腦按「更新資料」就會更新）`);
+  L.push('※ 僅供參考，不是買賣建議。');
+  return L;
 }
 
 // ───────────── Telegram ─────────────
@@ -156,8 +246,11 @@ const HELP_MEMBER = '打股票代號或名稱就好，例如：\n2330\n台積\n\
   + '一則訊息可以打好幾行，一次查好幾檔（最多 10 檔）。\n'
   + '數字是用前一個交易日收盤算的支一／支二／壓一／壓二；'
   + '盤中會多一行：今天有沒有跌破支一又站回。\n※ 僅供參考，不是買賣建議。';
-const HELP_OWNER = HELP_MEMBER + '\n\n主人專用：\n設定邀請碼 xxxx　（朋友傳「加入 xxxx」就能用）\n'
-  + '邀請碼　看現在的邀請碼\n成員　看誰加入了\n移除 名字或ID\n清除成員';
+const HELP_DIAG = '\n\n下面的「籌碼診斷」：大戶線、千張大戶、借券、法人、近20日▲，'
+  + '✅ 是 ◆ 共振加碼的條件有符合；「收盤高於 X 會出 ▲」是照 TIDEWISE 的買訊公式推算的突破價。';
+const HELP_OWNER = HELP_MEMBER + HELP_DIAG + '\n\n主人專用：\n設定邀請碼 xxxx　（朋友傳「加入 xxxx」就能用）\n'
+  + '邀請碼　看現在的邀請碼\n成員　看誰加入了\n移除 名字或ID\n清除成員\n'
+  + '開放診斷／關閉診斷　朋友看不看得到籌碼診斷（預設看不到）';
 const STRANGER = '這是私人的支撐壓力查詢機器人。\n有邀請碼的話，傳「加入 邀請碼」。';
 
 async function members(env) {
@@ -196,6 +289,11 @@ async function ownerCommand(env, text, send) {
     for (const x of hit) await env.MEMBERS.delete('m:' + x.id);
     await send(hit.length ? `已移除：${hit.map((x) => x.name || x.id).join('、')}` : `成員裡找不到「${key}」`); return true;
   }
+  if (text === '開放診斷' || text === '關閉診斷') {
+    const on = text === '開放診斷';
+    if (on) await env.MEMBERS.put('diag_open', '1'); else await env.MEMBERS.delete('diag_open');
+    await send(on ? '已開放：加入的朋友查股票時也會看到籌碼診斷。' : '已關閉：籌碼診斷只有你看得到。'); return true;
+  }
   if (text === '清除成員') {
     const list = await members(env);
     for (const x of list) await env.MEMBERS.delete('m:' + x.id);
@@ -233,7 +331,10 @@ async function handle(update, env) {
   }
   if (!member) return send(STRANGER);
   if (owner && (await ownerCommand(env, text, send))) return;
-  if (/^\/?(start|help|說明|指令|\?|？)$/i.test(text)) return send(owner ? HELP_OWNER : HELP_MEMBER);
+  const diag = owner || (await env.MEMBERS.get('diag_open')) === '1';
+  if (/^\/?(start|help|說明|指令|\?|？)$/i.test(text)) {
+    return send(owner ? HELP_OWNER : HELP_MEMBER + (diag ? HELP_DIAG : ''));
+  }
 
   const t = await table();
   if (!t) return send('支撐壓力表暫時讀不到，等一下再試。');
@@ -245,13 +346,55 @@ async function handle(update, env) {
       await send('有好幾檔符合，請改打代號：\n' + hits.map((c) => `${c} ${t.s[c][0]}`).join('\n')
         + (hits.more ? `\n……還有 ${hits.more} 檔，名字打完整一點會更準` : ''));
     }
-    else await send(await card(t, hits[0]));
+    else await send(await card(t, hits[0], { env, diag, owner }));
   }
+}
+
+// ───────────── 電腦上傳摘要：POST /summary（Authorization: Bearer SUMMARY_KEY）─────────────
+// 內容是好幾行「分組\t{json}」（分組＝代號前兩碼，或 meta）；只寫 KV、不解析，所以很省 CPU。
+// 內容只有「ping」＝測試密碼。
+const jsonRes = (obj, status = 200) => new Response(JSON.stringify(obj), {
+  status, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
+
+function sameSecret(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !b) return false;
+  let diff = a.length === b.length ? 0 : 1;
+  for (let i = 0; i < b.length; i++) diff |= (i < a.length ? a.charCodeAt(i) : 0) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function summaryUpload(request, env) {
+  if (!env.SUMMARY_KEY) return jsonRes({ ok: false, error: 'SUMMARY_KEY not set' }, 503);
+  const key = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim();
+  if (!sameSecret(key, String(env.SUMMARY_KEY).trim())) return jsonRes({ ok: false, error: 'bad key' }, 401);
+  const body = await request.text();
+  if (body.length > 4000000) return jsonRes({ ok: false, error: 'too big' }, 413);
+  if (body.trim() === 'ping') return jsonRes({ ok: true });
+  const items = [];
+  for (const line of body.split('\n')) {
+    if (!line.trim()) continue;
+    const tab = line.indexOf('\t');
+    const k = tab > 0 ? line.slice(0, tab) : '';
+    const v = line.slice(tab + 1).trim();
+    if (!/^(meta|[0-9A-Z]{2})$/.test(k) || !v.startsWith('{') || !v.endsWith('}')) {
+      return jsonRes({ ok: false, error: 'bad line' }, 400);
+    }
+    items.push([k, v]);
+  }
+  if (!items.length || items.length > 40) return jsonRes({ ok: false, error: 'need 1-40 lines' }, 400);
+  for (const [k, v] of items) await env.MEMBERS.put('sum:' + k, v);
+  return jsonRes({ ok: true, n: items.length });
 }
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (request.method === 'POST' && url.pathname === '/summary') {
+      try { return await summaryUpload(request, env); } catch (e) {
+        console.log('summary upload error', e && e.name);
+        return jsonRes({ ok: false, error: 'server error' }, 500);
+      }
+    }
     if (request.method !== 'POST' || url.pathname !== '/telegram') {
       return new Response('TIDEWISE levels bot', { status: 200 });
     }
@@ -265,4 +408,4 @@ export default {
   },
 };
 
-export { handle, statusLine, fmt, find, twNow, card };
+export { handle, statusLine, fmt, find, twNow, card, diagLines, sameSecret };
