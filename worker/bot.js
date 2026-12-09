@@ -218,6 +218,15 @@ function diagLines(rec, live, levelsAsof) {
     const [kind, d, price] = rec.sig;
     L.push(`🔔 買訊：${kind === '◆' ? '◆ 共振加碼' : '▲ 初次買訊'} ${md(d)}（${fmt(price)}）`);
   }
+  if (rec.trk && rec.trk[0] !== 'next') {        // v16.2 最近一次 ▲ 之後走到哪一步
+    const [st, sd, ed, entry, ret, peak, pd, waited, redD, orD] = rec.trk;
+    const tag = st === 'red' ? `🔴 收破支二 ${md(redD)}` : st === 'wait' ? `⏳ ${waited} 天沒創高`
+      : st === 'orange' ? `🟠 爆量收黑 ${md(orD)}（回測：先賣一半）` : '🟢 還在走';
+    L.push(`📍 ▲ ${md(sd)} 之後：${ed ? `${md(ed)} 進 ${fmt(entry)}，${sgn(ret, '%')}` : ''}`
+      + `｜最高 ${fmt(peak)}（${md(pd)}）｜${tag}`);
+  } else if (rec.trk) {
+    L.push(`📍 ▲ ${md(rec.trk[1])} 剛出：明天才算進場`);
+  }
   if (rec.hc && rec.bx) {
     const [lo, up, width, trig] = rec.bx;
     const need = Math.max(trig, rec.hc);
@@ -229,7 +238,7 @@ function diagLines(rec, live, levelsAsof) {
         + `（整理區 ${fmt(lo)}～${fmt(up)}${need > trig ? '，也要在大戶線上' : ''}）`);
     }
   }
-  if (levelsAsof && rec.d < levelsAsof) L.push(`（電腦上的資料停在 ${md(rec.d)}：開電腦按「更新資料」就會更新）`);
+  if (levelsAsof && rec.d < levelsAsof) L.push(`（電腦上的資料停在 ${md(rec.d)}：開電腦按「全部更新」就會更新）`);
   L.push('※ 僅供參考，不是買賣建議。');
   return L;
 }
