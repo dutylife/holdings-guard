@@ -99,7 +99,7 @@ async function quoteMis(code, market) {
     if (!r.ok) return null;
     const x = ((await r.json()).msgArray || [])[0];
     if (!x || !/^\d{8}$/.test(String(x.d || ''))) return null;
-    const price = misNum(x.z) || misNum(x.pz) || misNum(x.b) || misNum(x.a) || misNum(x.o);
+    const price = misNum(x.z) || misNum(x.pz) || misNum(x.b) || misNum(x.a);   // 不用開盤價頂
     const low = misNum(x.l);
     if (!price || !low) return null;
     const d = String(x.d);
@@ -109,8 +109,27 @@ async function quoteMis(code, market) {
   }
 }
 
+// Yahoo 奇摩股市（台灣站）：延遲 0，Cloudflare 也連得到（12/10 實測；證交所 MIS 從 Cloudflare 連不到）
+async function quoteYtw(code, market) {
+  try {
+    const url = `https://tw.stock.yahoo.com/_td-stock/api/resource/StockServices.stockList;symbols=${code}.${market}`;
+    const r = await fetch(url, { headers: { 'User-Agent': UA, Accept: 'application/json' } });
+    if (!r.ok) return null;
+    const x = ((await r.json()) || [])[0];
+    if (!x) return null;
+    const raw = (k) => { const v = x[k] && typeof x[k] === 'object' ? x[k].raw : x[k]; const n = parseFloat(v); return n > 0 ? n : null; };
+    const price = raw('price');
+    const low = raw('regularMarketDayLow');
+    const t = Date.parse(x.regularMarketTime);
+    if (!price || !low || !t) return null;
+    return { price, low, day: new Date(t + 8 * 3600 * 1000).toISOString().slice(0, 10), src: 'ytw' };
+  } catch (e) {
+    return null;
+  }
+}
+
 async function quote(code, market) {
-  const live = await quoteMis(code, market);
+  const live = (await quoteYtw(code, market)) || (await quoteMis(code, market));
   if (live) return live;
   try {
     const url = `https://query1.finance.yahoo.com/v8/finance/chart/${code}.${market}?range=1d&interval=1m`;

@@ -230,6 +230,53 @@ def _mis_num(x):
     return v if v > 0 else None
 
 
+def ytw_quotes(items):
+    """Yahoo 奇摩股市（台灣站）即時報價：延遲 0，一次可問很多檔。[(代號, 市場)] → {代號: 報價}。"""
+    import requests
+    out = {}
+    for k in range(0, len(items), 30):
+        syms = ','.join(f'{c}.{m}' for c, m in items[k:k + 30])
+        try:
+            r = requests.get('https://tw.stock.yahoo.com/_td-stock/api/resource/StockServices.stockList;symbols='
+                             + syms, headers={'User-Agent': 'Mozilla/5.0'}, timeout=10)
+            arr = r.json()
+        except Exception:
+            continue
+        for x in arr if isinstance(arr, list) else []:
+            def raw(key):
+                v = x.get(key)
+                v = v.get('raw') if isinstance(v, dict) else v
+                try:
+                    v = float(v)
+                except (TypeError, ValueError):
+                    return None
+                return v if v > 0 else None
+            code = str(x.get('systexId') or str(x.get('symbol') or '').split('.')[0])
+            try:
+                day = datetime.fromisoformat(str(x.get('regularMarketTime')).replace('Z', '+00:00')).astimezone(TW).date()
+            except ValueError:
+                continue
+            price, low = raw('price'), raw('regularMarketDayLow')
+            if code and price and low:
+                out[code] = {'price': price, 'low': low, 'high': raw('regularMarketDayHigh'),
+                             'prev': raw('regularMarketPreviousClose'), 'day': day, 'limit_up': raw('limitUpPrice'),
+                             'src': 'ytw'}
+    return out
+
+
+def live_quotes(items, replace=True):
+    """先 Yahoo 奇摩即時，沒拿到的再問證交所 MIS。"""
+    out = ytw_quotes(items)
+    rest = [(c, m) for c, m in items if c not in out]
+    if rest:
+        out.update(mis_quotes(rest, replace=False))
+    if replace:
+        _MIS['cache'], _MIS['at'] = dict(out), time.time()
+    else:
+        _MIS['cache'].update(out)
+    return out
+
+
 def mis_quotes(items, replace=True):
     """[(代號, 市場)] → {代號: 報價}；一次問完全部持股。失敗回 {}（之後改用 Yahoo）。
     replace=False：只補進快取（查單一檔時用），不動「全部持股」那份的時間。"""
@@ -263,7 +310,7 @@ def mis_quotes(items, replace=True):
                 continue
             low, high = _mis_num(x.get('l')), _mis_num(x.get('h'))
             price = (_mis_num(x.get('z')) or _mis_num(x.get('pz')) or _mis_num(x.get('b'))
-                     or _mis_num(x.get('a')) or _mis_num(x.get('o')))
+                     or _mis_num(x.get('a')))          # 兩次撮合之間沒成交價：用買賣價，不用開盤價
             if code and price and low:
                 out[code] = {'price': price, 'low': low, 'high': high, 'prev': _mis_num(x.get('y')), 'day': day,
                              'limit_up': _mis_num(x.get('u')), 'src': 'mis', 'time': x.get('t')}
@@ -278,7 +325,7 @@ def quote(code, market):
     """盤中報價：現價、今天最低、資料日期。先用剛抓的證交所即時報價；沒有才問 Yahoo（晚 20 分鐘）。"""
     q = _MIS['cache'].get(code) if time.time() - _MIS['at'] < 30 else None
     if q is None:
-        q = mis_quotes([(code, market)], replace=False).get(code)
+        q = live_quotes([(code, market)], replace=False).get(code)
     if q:
         return q
     return quote_yahoo(code, market)
@@ -705,7 +752,7 @@ class Guard:
     def check_quotes(self, today):
         """回傳 (試了幾檔, 成功筆數, 有今天成交的筆數)。"""
         tried = ok = traded = 0
-        mis_quotes([(c, h['market']) for c, h in self.st['holdings'].items()])   # 一次抓全部（即時）
+        live_quotes([(c, h['market']) for c, h in self.st['holdings'].items()])   # 一次抓全部（即時）
         for code, h in list(self.st['holdings'].items()):
             lv = self.st['levels'].get(code)
             if not lv or (lv.get('s1') is None and lv.get('s2') is None):
