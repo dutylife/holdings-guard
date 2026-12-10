@@ -57,6 +57,8 @@ RELOCK_SECS = 30      # 打開後要再鎖住超過 30 秒，之後又打開才�
 MAX_LU_ALERTS = 5     # 漲停打開每檔每天最多通知幾次
 TABLE_KICK = (14, 5)  # 收盤後這個時間叫「全市場支撐壓力表」（levels.yml）
 # 收盤後的出場提醒（12/09 回測 2,954 個 ▲：這兩條加上跌破支二，平均少虧最多、抱最短）
+REARM_SECS = 300      # 跌破通知過的線：現價站回那條線上面 5 分鐘，之後又跌破就再通知
+MAX_REBREAK = 3       # 同一條線一天最多再通知幾次
 BIG_VOL = 2.0         # 🟠 爆量收黑：今天量 ≥ 前 20 日均量 2 倍、收黑、而且比買進那天收盤高 → 先賣一半
 WAIT_DAYS = 5         # ⏳ 買進後的最高點之後，連續 5 個交易日沒創新高 → 考慮抽出資金
 SUFFIX = {'TW': '.TW', 'TWO': '.TWO'}
@@ -749,6 +751,45 @@ class Guard:
             return None
 
     # ---- 盤中 ----
+    def _rebreak(self, code, h, q, lv, al, today):
+        """通知過的線（支一／支二）：現價站回「今天的」那條線上面 REARM_SECS 秒，之後又跌破 → 再通知。
+        之前只有「收盤站回」才重新盯，會漏掉「盤中站回又撐不住」（12/10 波若威）。回傳 True＝這輪發過通知。"""
+        price, now, sent = q.get('price'), time.time(), False
+        if not price:
+            return False
+        for key, name in (('s2', '支二'), ('s1', '支一')):
+            r, level = al.get(key), lv.get(key)
+            if not r or level is None:
+                continue
+            if r.get('rb_day') != today.isoformat():          # 每天重算次數
+                r.update(rb_day=today.isoformat(), rb_n=0, armed=False, above=None)
+            if price >= level:
+                r['above'] = r.get('above') or now
+                if not r.get('armed') and now - r['above'] >= REARM_SECS and r['rb_n'] < MAX_REBREAK:
+                    r['armed'] = True                     # 只放在記憶體；重開的話再站 5 分鐘就好
+                continue
+            r['above'] = None
+            if not r.get('armed') or sent:
+                continue
+            again = r.get('date') == today.isoformat()        # 今天已經通知過這條線 →「又」跌破
+            r.update(armed=False, rb_n=r['rb_n'] + 1, level=level, low=q['low'], date=today.isoformat())
+            if key == 's2' and 's1' in al:
+                al['s1'].update(armed=False, above=None)
+            nxt = (f'下一道是支二 {fmt(lv.get("s2"))}' if key == 's1' and lv.get('s2') is not None
+                   else f'支一 {fmt(lv.get("s1"))}')
+            more = (f'再站回 5 分鐘以上又跌破才會再通知（今天還剩 {MAX_REBREAK - r["rb_n"]} 次）。'
+                    if r['rb_n'] < MAX_REBREAK else f'今天這條線已通知 {MAX_REBREAK} 次，收盤站回才會重新盯。')
+            icon = '🔴' if key == 's2' else '🟡'
+            self.tg.send('\n'.join([
+                f'{icon} {"又" if again else ""}跌破{name}｜{code} {h["name"]}',
+                f'{name} {fmt(level)} → 現價 {fmt(price)}（剛剛站回{name}上面，又撐不住）',
+                f'今天最低 {fmt(q["low"])}　{nxt}　昨收 {fmt(lv["close"])}',
+                more]))
+            sent = True
+            self.store.save()
+            log('發出 1 則再跌破通知')
+        return sent
+
     def check_quotes(self, today):
         """回傳 (試了幾檔, 成功筆數, 有今天成交的筆數)。"""
         tried = ok = traded = 0
@@ -770,6 +811,8 @@ class Guard:
             al = self.st['alerts'].get(code) or {}
             low, s1, s2 = q['low'], lv.get('s1'), lv.get('s2')
             rec = lambda lvl: {'level': lvl, 'date': today.isoformat(), 'low': low}
+            if self._rebreak(code, h, q, lv, al, today):
+                continue
             if s2 is not None and low < s2 and 's2' not in al:
                 al['s2'] = rec(s2)
                 if s1 is not None and 's1' not in al:
@@ -777,13 +820,13 @@ class Guard:
                 text = [f'🔴 跌破支二｜{code} {h["name"]}',
                         f'支二 {fmt(s2)} → 今天最低 {fmt(low)}，現價 {fmt(q["price"])}',
                         f'支一 {fmt(s1)}　昨收 {fmt(lv["close"])}',
-                        f'今天不再通知這檔；收盤站回 {fmt(s2)} 以上才會重新盯支二。']
+                        '站回支二上面 5 分鐘以上又跌破，會再通知（一天最多 3 次）。']
             elif s1 is not None and low < s1 and 's1' not in al and 's2' not in al:
                 al['s1'] = rec(s1)
                 text = [f'🟡 跌破支一｜{code} {h["name"]}',
                         f'支一 {fmt(s1)} → 今天最低 {fmt(low)}，現價 {fmt(q["price"])}',
                         f'下一道是支二 {fmt(s2)}　昨收 {fmt(lv["close"])}',
-                        '支一今天不再通知；跌破支二會再通知一次。']
+                        '跌破支二會再通知；站回支一上面 5 分鐘以上又跌破，也會再通知。']
             else:
                 continue
             self.st['alerts'][code] = al
@@ -850,8 +893,8 @@ class Guard:
                     lv = self.st['levels'].get(c) or {}
                     al = self.st['alerts'].get(c) or {}
                     rows.append(f'{c} {h["name"]}　支一 {fmt(lv.get("s1"))}　支二 {fmt(lv.get("s2"))}'
-                                + ('（支二已通知，等站回）' if 's2' in al else
-                                   '（支一已通知，等站回）' if 's1' in al else ''))
+                                + ('（支二已通知過）' if 's2' in al else
+                                   '（支一已通知過）' if 's1' in al else ''))
                 text = f'已上班｜今天盯 {len(hs)} 檔\n' + '\n'.join(rows)
                 if failed:
                     text += f'\n（{len(failed)} 檔今天抓不到日 K，沿用上一次的價位）'
@@ -911,7 +954,7 @@ HELP = ('我是持股守門員，可以這樣跟我說：\n'
         '買進日 3661 12/3　改買進日（收盤提醒從這天算）\n'
         '一則訊息可以打好幾行，一行一個。\n\n'
         '每個交易日 08:45 左右開工；盤中跌破支一、支二各通知一次，漲停被打開也會馬上通知，'
-        '收盤站回那條線以上才會重新盯。\n'
+        '站回那條線上面 5 分鐘以上又跌破，會再通知（一天最多 3 次）。\n'
         '收盤後（14:05）：🟠 爆量收黑（量是 20 日均量 2 倍、收黑、還在賺）→ 回測是先賣一半；'
         f'⏳ 買進後的最高點之後 {WAIT_DAYS} 個交易日沒創新高 → 回測是抽出資金。')
 
