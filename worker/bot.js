@@ -88,7 +88,30 @@ function find(t, token) {
 }
 
 // ───────────── 即時報價（Yahoo）─────────────
+// 即時報價：先問證交所 MIS（約 5 秒更新）；不行才用 Yahoo（台股固定晚 20 分鐘，12/10 實測）
+const misNum = (x) => { const v = parseFloat(String(x ?? '').split('_')[0]); return v > 0 ? v : null; };
+async function quoteMis(code, market) {
+  try {
+    const ch = `${market === 'TWO' ? 'otc' : 'tse'}_${code}.tw`;
+    const url = `https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=${ch}&json=1&delay=0&_=${Date.now()}`;
+    const r = await fetch(url, { headers: { 'User-Agent': UA, Accept: 'application/json',
+      Referer: 'https://mis.twse.com.tw/stock/index.jsp' } });
+    if (!r.ok) return null;
+    const x = ((await r.json()).msgArray || [])[0];
+    if (!x || !/^\d{8}$/.test(String(x.d || ''))) return null;
+    const price = misNum(x.z) || misNum(x.pz) || misNum(x.b) || misNum(x.a) || misNum(x.o);
+    const low = misNum(x.l);
+    if (!price || !low) return null;
+    const d = String(x.d);
+    return { price, low, day: `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`, src: 'mis' };
+  } catch (e) {
+    return null;
+  }
+}
+
 async function quote(code, market) {
+  const live = await quoteMis(code, market);
+  if (live) return live;
   try {
     const url = `https://query1.finance.yahoo.com/v8/finance/chart/${code}.${market}?range=1d&interval=1m`;
     const r = await fetch(url, { headers: { 'User-Agent': UA, Accept: 'application/json' } });
@@ -424,4 +447,4 @@ export default {
   },
 };
 
-export { handle, statusLine, fmt, find, twNow, card, diagLines, sameSecret };
+export { handle, statusLine, fmt, find, twNow, card, diagLines, sameSecret, quote };
