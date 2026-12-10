@@ -217,8 +217,75 @@ def daily_bars(code, market, before):
     return pd.DataFrame(rows) if rows else None
 
 
+# ── 即時報價：證交所 MIS（約 5 秒更新）。Yahoo 的台股報價固定晚 20 分鐘（12/10 實測），只當備援。
+MIS_URL = 'https://mis.twse.com.tw/stock/api/getStockInfo.jsp'
+_MIS = {'s': None, 'cache': {}, 'at': 0.0}
+
+
+def _mis_num(x):
+    try:
+        v = float(str(x).split('_')[0])
+    except (TypeError, ValueError):
+        return None
+    return v if v > 0 else None
+
+
+def mis_quotes(items, replace=True):
+    """[(代號, 市場)] → {代號: 報價}；一次問完全部持股。失敗回 {}（之後改用 Yahoo）。
+    replace=False：只補進快取（查單一檔時用），不動「全部持股」那份的時間。"""
+    import requests
+    if not items:
+        return {}
+    if _MIS['s'] is None:
+        s = requests.Session()
+        s.headers['User-Agent'] = 'Mozilla/5.0'
+        try:
+            s.get('https://mis.twse.com.tw/stock/index.jsp', timeout=10)
+        except Exception:
+            pass
+        _MIS['s'] = s
+    out = {}
+    for k in range(0, len(items), 40):
+        chans = '|'.join(f"{'otc' if m == 'TWO' else 'tse'}_{c}.tw" for c, m in items[k:k + 40])
+        try:
+            r = _MIS['s'].get(MIS_URL, params={'ex_ch': chans, 'json': '1', 'delay': '0',
+                                               '_': int(time.time() * 1000)}, timeout=10)
+            arr = r.json().get('msgArray') or []
+        except Exception:
+            _MIS['s'] = None
+            continue
+        for x in arr:
+            code = str(x.get('c') or '')
+            d = str(x.get('d') or '')
+            try:
+                day = datetime.strptime(d, '%Y%m%d').date()
+            except ValueError:
+                continue
+            low, high = _mis_num(x.get('l')), _mis_num(x.get('h'))
+            price = (_mis_num(x.get('z')) or _mis_num(x.get('pz')) or _mis_num(x.get('b'))
+                     or _mis_num(x.get('a')) or _mis_num(x.get('o')))
+            if code and price and low:
+                out[code] = {'price': price, 'low': low, 'high': high, 'prev': _mis_num(x.get('y')), 'day': day,
+                             'limit_up': _mis_num(x.get('u')), 'src': 'mis', 'time': x.get('t')}
+    if replace:
+        _MIS['cache'], _MIS['at'] = dict(out), time.time()
+    else:
+        _MIS['cache'].update(out)
+    return out
+
+
 def quote(code, market):
-    """盤中報價：現價、今天最低、資料日期。"""
+    """盤中報價：現價、今天最低、資料日期。先用剛抓的證交所即時報價；沒有才問 Yahoo（晚 20 分鐘）。"""
+    q = _MIS['cache'].get(code) if time.time() - _MIS['at'] < 30 else None
+    if q is None:
+        q = mis_quotes([(code, market)], replace=False).get(code)
+    if q:
+        return q
+    return quote_yahoo(code, market)
+
+
+def quote_yahoo(code, market):
+    """盤中報價（Yahoo，台股晚 20 分鐘）：現價、今天最低、資料日期。"""
     res = yahoo_chart(code + SUFFIX[market], {'range': '1d', 'interval': '1m'})
     if not res:
         return None
@@ -638,6 +705,7 @@ class Guard:
     def check_quotes(self, today):
         """回傳 (試了幾檔, 成功筆數, 有今天成交的筆數)。"""
         tried = ok = traded = 0
+        mis_quotes([(c, h['market']) for c, h in self.st['holdings'].items()])   # 一次抓全部（即時）
         for code, h in list(self.st['holdings'].items()):
             lv = self.st['levels'].get(code)
             if not lv or (lv.get('s1') is None and lv.get('s2') is None):
@@ -683,7 +751,7 @@ class Guard:
         prev = q.get('prev') or lv.get('close')
         if not prev or not q.get('high') or not q.get('price'):
             return
-        lim = limit_up(prev, etf=code.startswith('00'))
+        lim = q.get('limit_up') or limit_up(prev, etf=code.startswith('00'))   # 證交所直接給漲停價
         iso = today.isoformat()
         book = {c: r for c, r in (self.st.get('lu') or {}).items() if r.get('d') == iso}
         rec = book.get(code) or {'d': iso, 'n': 1 if (self.st.get('lu_open') or {}).get(code) == iso else 0,
