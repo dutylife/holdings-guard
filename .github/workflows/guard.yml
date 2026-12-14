@@ -7,6 +7,10 @@ on:
         description: '只叫「全市場支撐壓力表」（測試用）'
         type: boolean
         default: false
+      test_preopen:
+        description: '馬上傳一次開盤前提醒（測試用）'
+        type: boolean
+        default: false
   schedule:                   # 備援（GitHub 排程常常會晚到，所以多放幾個；時間是 UTC，台灣要 +8）
     - cron: '31 0 * * 1-5'    # 台灣 08:31
     - cron: '52 0 * * 1-5'    # 08:52
@@ -47,3 +51,4 @@ jobs:
           HOLDINGS_KEY: ${{ secrets.HOLDINGS_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           KICK_TABLE: ${{ inputs.kick_table }}
+          PREOPEN_TEST: ${{ inputs.test_preopen }}

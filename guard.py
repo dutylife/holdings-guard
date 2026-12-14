@@ -29,6 +29,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 import levels
+import preopen
 
 TW = timezone(timedelta(hours=8))
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -86,6 +87,13 @@ def log(msg):
 
 def is_trading_day(d):
     return d.weekday() < 5 and d.isoformat() not in HOLIDAYS
+
+
+def prev_trading_day(d):
+    p = d - timedelta(days=1)
+    while not is_trading_day(p):
+        p -= timedelta(days=1)
+    return p
 
 
 def fmt(v):
@@ -876,7 +884,25 @@ class Guard:
         self.store.save()
         log('發出 1 則漲停打開通知')
 
+    def preopen(self, today):
+        """開盤前提醒（美股、台指期夜盤、VIX＋回測機率）：一天一次，09:00 以後才開工就不傳了。"""
+        if self.st.get('preopen') == today.isoformat() or hm(now_tw()) >= OPEN:
+            return
+        self.st['preopen'] = today.isoformat()
+        try:
+            text = preopen.build(today, prev_trading_day(today))
+        except Exception as e:
+            text = None
+            log(f'開盤前提醒出錯：{type(e).__name__}')
+        if text:
+            self.tg.send(text)
+            log('開盤前提醒已送出')
+        else:
+            log('開盤前提醒：資料都抓不到，今天不傳')
+        self.store.save()
+
     def run_day(self, today):
+        self.preopen(today)
         if self.st['levels_for'] != today.isoformat():
             failed = self.refresh_levels(today)
             self.store.save()
@@ -953,7 +979,7 @@ HELP = ('我是持股守門員，可以這樣跟我說：\n'
         '還會告訴你今天有沒有跌破支一又站回）\n'
         '買進日 3661 12/3　改買進日（收盤提醒從這天算）\n'
         '一則訊息可以打好幾行，一行一個。\n\n'
-        '每個交易日 08:45 左右開工；盤中跌破支一、支二各通知一次，漲停被打開也會馬上通知，'
+        '每個交易日 08:45 左右開工，先傳一則開盤前提醒（美股、台指期夜盤、VIX，加上回測的開高／開低機率）；盤中跌破支一、支二各通知一次，漲停被打開也會馬上通知，'
         '站回那條線上面 5 分鐘以上又跌破，會再通知（一天最多 3 次）。\n'
         '收盤後（14:05）：🟠 爆量收黑（量是 20 日均量 2 倍、收黑、還在賺）→ 回測是先賣一半；'
         f'⏳ 買進後的最高點之後 {WAIT_DAYS} 個交易日沒創新高 → 回測是抽出資金。')
@@ -974,6 +1000,14 @@ def main():
 
     if os.environ.get('KICK_TABLE') == 'true':      # 測試用：只叫全市場表
         kick_table()
+        return
+    if os.environ.get('PREOPEN_TEST') == 'true':    # 測試用：馬上傳一次開盤前提醒
+        d = now_tw().date()
+        while not is_trading_day(d):
+            d += timedelta(days=1)
+        text = preopen.build(d, prev_trading_day(d))
+        tg.send('（測試）' + (text or '開盤前資料都抓不到'), silent=True)
+        log('開盤前提醒測試：' + ('已送出' if text else '資料都抓不到'))
         return
     guard.handle_updates()
     n = now_tw()
