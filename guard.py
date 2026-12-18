@@ -1016,14 +1016,15 @@ class Guard:
 
     def flows_wait(self, today):
         """14:30 起每 2 分鐘看一次，公布了就發；等待時照樣回 Telegram 指令。"""
-        last = 0
+        last, waited = 0, False
         while self.st.get('flows_sent') != today.isoformat() and hm(now_tw()) < FLOWS_UNTIL:
+            waited = True
             if hm(now_tw()) >= FLOWS_FROM and time.time() - last >= FLOWS_EVERY:
                 last = time.time()
                 if self.send_flows(today, need_futures=hm(now_tw()) < FLOWS_NO_FUT):
                     break
             self.handle_updates(wait=50)
-        if self.st.get('flows_sent') != today.isoformat():
+        if waited and self.st.get('flows_sent') != today.isoformat():
             log('三大法人：到 16:30 還沒公布，交給之後的排程補發')
 
 
