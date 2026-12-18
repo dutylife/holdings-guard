@@ -33,6 +33,8 @@
 - `build_table.py` + `levels.yml`：每個交易日收盤後，把全部上市櫃股票＋ETF 的支一／支二／壓一／壓二算好，
   發布到 `table` 分支的 `levels.json`。
 - `worker/`：Cloudflare Worker，接 Telegram 訊息、翻這張表回覆；盤中多一行現價、今天最低、有沒有跌破支一又站回。
+  回覆下面有「📊 法人買賣超（20 日）」按鈕（看得到籌碼診斷的人才有）：按了傳一張近 20 日外資買賣超＋收盤的圖（QuickChart 畫，圖上只有數字）
+  和外資／投信／自營的表；資料是電腦傳上來的摘要（`fl`）。
 - 只有主人（`TELEGRAM_CHAT_ID`）和用邀請碼加入的人能查。主人對查詢機器人傳 `設定邀請碼 xxxx`，
   朋友傳 `加入 xxxx`。主人另有 `邀請碼`、`成員`、`移除 名字或ID`、`清除成員`。
 - 部署：Secrets 加上 `LEVELS_BOT_TOKEN`、`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`，

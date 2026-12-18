@@ -113,7 +113,7 @@ def secrets_json(secret):
 
 def webhook(url, secret):
     token = bot_token()
-    body = {'url': url, 'secret_token': secret, 'allowed_updates': ['message'], 'drop_pending_updates': True}
+    body = {'url': url, 'secret_token': secret, 'allowed_updates': ['message', 'callback_query'], 'drop_pending_updates': True}
     req = urllib.request.Request(f'https://api.telegram.org/bot{token}/setWebhook', method='POST',
                                  data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
     import time

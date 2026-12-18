@@ -11,6 +11,9 @@
 // 算好傳到 POST /summary（用 SUMMARY_KEY），存在 KV（sum:代號前兩碼）。查股票時接在支壓下面。
 // 預設只有主人看得到；主人傳「開放診斷」後，加入的朋友也看得到。
 //
+// 診斷卡下面有「📊 法人買賣超」按鈕（12/19）：按了傳一張近 20 日外資買賣超＋收盤的圖（QuickChart 畫）
+// 和外資／投信／自營的表。資料也是電腦傳上來的摘要（rec.fl）。圖上只有數字，中文都在圖下的說明裡。
+//
 // 需要的設定（部署時由 GitHub Actions 放進去）：
 //   BOT_TOKEN、OWNER_ID、WEBHOOK_SECRET、SUMMARY_KEY（secrets），MEMBERS（KV）
 
@@ -195,6 +198,7 @@ async function card(t, code, opt = {}) {
     lines.push('', sum.meta ? `📋 電腦傳上來的資料（${md(sum.meta.asof)}）裡沒有這檔`
       : '📋 還沒收到電腦傳上來的籌碼資料（TIDEWISE UP 設定頁填好上傳密碼，按「立即上傳」）');
   }
+  opt.hasFl = !!(sum && sum.rec && Array.isArray(sum.rec.fl) && sum.rec.fl.length);
   return [head, ...lines.map(esc)].join('\n');
 }
 
@@ -303,7 +307,8 @@ const HELP_MEMBER = '打股票代號或名稱就好，例如：\n2330\n台積\n\
   + '數字是用前一個交易日收盤算的支一／支二／壓一／壓二；'
   + '盤中會多一行：今天有沒有跌破支一又站回。\n※ 僅供參考，不是買賣建議。';
 const HELP_DIAG = '\n\n下面的「籌碼診斷」：大戶線、千張大戶、借券、法人、近20日▲，'
-  + '✅ 是 ◆ 共振加碼的條件有符合；「收盤高於 X 會出 ▲」是照 TIDEWISE 的買訊公式推算的突破價。';
+  + '✅ 是 ◆ 共振加碼的條件有符合；「收盤高於 X 會出 ▲」是照 TIDEWISE 的買訊公式推算的突破價。'
+  + '\n回覆下面的「📊 法人買賣超」按鈕：近 20 日外資買賣超的圖，和外資／投信／自營的表。';
 const HELP_OWNER = HELP_MEMBER + HELP_DIAG + '\n\n主人專用：\n設定邀請碼 xxxx　（朋友傳「加入 xxxx」就能用）\n'
   + '邀請碼　看現在的邀請碼\n成員　看誰加入了\n移除 名字或ID\n清除成員\n'
   + '開放診斷／關閉診斷　朋友看不看得到籌碼診斷（預設看不到）';
@@ -359,6 +364,7 @@ async function ownerCommand(env, text, send) {
 }
 
 async function handle(update, env) {
+  if (update.callback_query) return handleCallback(update.callback_query, env);
   const msg = update.message;
   if (!msg || !msg.text || !msg.chat || msg.chat.type !== 'private') return;
   const uid = String((msg.from && msg.from.id) || msg.chat.id);
@@ -404,8 +410,137 @@ async function handle(update, env) {
       await send('有好幾檔符合，請改打代號：\n' + hits.map((c) => `${c} ${t.s[c][0]}`).join('\n')
         + (hits.more ? `\n……還有 ${hits.more} 檔，名字打完整一點會更準` : ''));
     }
-    else await sendHtml(await card(t, hits[0], { env, diag, owner }));
+    else {
+      const opt = { env, diag, owner };
+      const html = await card(t, hits[0], opt);
+      if (opt.hasFl) {
+        await tg(env, 'sendMessage', { chat_id: msg.chat.id, text: html, parse_mode: 'HTML', disable_web_page_preview: true,
+          reply_markup: { inline_keyboard: [[{ text: '📊 法人買賣超（20 日）', callback_data: 'fl:' + hits[0] }]] } });
+      } else await sendHtml(html);
+    }
   }
+}
+
+// ───────────── 📊 法人買賣超（按鈕）─────────────
+const FL_UP = '#E24B4A', FL_DN = '#1D9E75', FL_LINE = '#E08A1E';
+// 等寬字裡中文佔兩格：照顯示寬度補空白，表格才會對齊
+const dispW = (t) => [...String(t)].reduce((n, ch) => n + (/[\u2E80-\uFFEF]/.test(ch) ? 2 : 1), 0);
+const padW = (t, w) => ' '.repeat(Math.max(0, w - dispW(t))) + t;
+const mmdd = (s) => `${Number(s.slice(0, 2))}/${s.slice(2)}`;
+function lotsTxt(v, minus = '−') {
+  if (v === null || v === undefined) return '—';
+  const n = Math.round(Number(v));
+  return n === 0 ? '0' : (n > 0 ? '+' : minus) + Math.abs(n).toLocaleString('en-US');
+}
+
+function flowSummary(fl, k, name) {
+  const v = fl.map((r) => r[k]).filter((x) => x !== null && x !== undefined);
+  if (!v.length) return `${name}：沒有資料`;
+  const last = v[v.length - 1];
+  const sign = Math.sign(last);
+  let run = 0;
+  for (let i = v.length - 1; i >= 0 && sign !== 0 && Math.sign(v[i]) === sign; i--) run++;
+  const sum = (a) => a.reduce((x, y) => x + y, 0);
+  const head = sign ? `${name}連 ${run} 天${sign > 0 ? '買超' : '賣超'}` : `${name}最近一天沒買沒賣`;
+  return `${head}・近 5 日 ${lotsTxt(sum(v.slice(-5)))}・近 ${v.length} 日 ${lotsTxt(sum(v))} 張`;
+}
+
+// 說明＋表（Telegram 圖片說明最多 1024 字）
+function flowCaption(code, name, rec) {
+  const fl = rec.fl;
+  const head = [`📊 ${esc(code)} ${esc(name)}　法人買賣超（張）`,
+    esc(flowSummary(fl, 1, '外資')), esc(flowSummary(fl, 2, '投信'))];
+  const rows = [padW('日期', 5) + padW('外資', 7) + padW('投信', 6) + padW('自營', 6) + padW('收盤', 7)];
+  for (const r of [...fl].reverse().slice(0, 10)) {
+    rows.push(padW(mmdd(r[0]), 5) + padW(lotsTxt(r[1], '-'), 7) + padW(lotsTxt(r[2], '-'), 6) + padW(lotsTxt(r[3], '-'), 6)
+      + padW(fmt(r[4]), 7));
+  }
+  const tail = `紅綠柱＝外資買賣超、橘線＝收盤（資料到 ${md(rec.d)}）`;
+  let out = head.join('\n') + `\n<pre>${esc(rows.join('\n'))}</pre>\n` + esc(tail);
+  while (out.length > 1000 && rows.length > 4) {      // 保險：太長就少幾天
+    rows.pop();
+    out = head.join('\n') + `\n<pre>${esc(rows.join('\n'))}</pre>\n` + esc(tail);
+  }
+  return out;
+}
+
+function flowChartConfig(rec) {
+  const fl = rec.fl;
+  const nets = fl.map((r) => (r[1] === null ? 0 : r[1]));
+  return {
+    type: 'bar',
+    data: {
+      labels: fl.map((r) => mmdd(r[0])),
+      datasets: [
+        { type: 'line', data: fl.map((r) => r[4]), yAxisID: 'p', borderColor: FL_LINE, backgroundColor: 'rgba(0,0,0,0)',
+          borderWidth: 3, pointRadius: 3, pointBackgroundColor: FL_LINE, fill: false, lineTension: 0 },
+        { type: 'bar', data: nets, yAxisID: 'n', backgroundColor: nets.map((v) => (v >= 0 ? FL_UP : FL_DN)) },
+      ],
+    },
+    options: {
+      legend: { display: false },
+      scales: {
+        xAxes: [{ gridLines: { display: false }, ticks: { fontSize: 13, maxRotation: 0, autoSkip: true, maxTicksLimit: 6 } }],
+        yAxes: [
+          { id: 'n', position: 'left', ticks: { fontSize: 13 }, gridLines: { color: '#EEEEEE', zeroLineColor: '#999999' } },
+          { id: 'p', position: 'right', ticks: { fontSize: 13, fontColor: FL_LINE }, gridLines: { display: false } },
+        ],
+      },
+    },
+  };
+}
+
+async function flowChartPng(rec) {
+  try {
+    const r = await fetch('https://quickchart.io/chart', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chart: flowChartConfig(rec), width: 720, height: 420, backgroundColor: 'white', format: 'png' }),
+    });
+    const type = r.headers.get('content-type') || '';
+    if (!r.ok || !type.startsWith('image/')) return null;
+    return await r.arrayBuffer();
+  } catch (e) {
+    console.log('quickchart failed', e && e.name);
+    return null;
+  }
+}
+
+async function handleCallback(cq, env) {
+  const uid = String((cq.from && cq.from.id) || '');
+  const chat = cq.message && cq.message.chat && cq.message.chat.id;
+  const answer = (text) => tg(env, 'answerCallbackQuery', { callback_query_id: cq.id, ...(text ? { text } : {}) });
+  const m = String(cq.data || '').match(/^fl:([0-9A-Z]{4,6})$/);
+  if (!m || !chat) return answer();
+  const owner = uid === String(env.OWNER_ID).trim();
+  const member = owner || !!(await env.MEMBERS.get('m:' + uid));
+  const diag = owner || (member && (await env.MEMBERS.get('diag_open')) === '1');
+  if (!diag) return answer('沒有權限看這個');
+  await answer('畫圖中…');
+  const code = m[1];
+  const sum = await summaryFor(env, code);
+  const rec = sum && sum.rec;
+  if (!rec || !Array.isArray(rec.fl) || !rec.fl.length) {
+    return tg(env, 'sendMessage', { chat_id: chat, text: `${code}：電腦還沒傳上法人買賣超資料（開電腦按「全部更新」）` });
+  }
+  const t = await table();
+  const name = (t && t.s[code] && t.s[code][0]) || rec.n || '';
+  const caption = flowCaption(code, name, rec);
+  const png = await flowChartPng(rec);
+  if (png) {
+    const fd = new FormData();
+    fd.append('chat_id', String(chat));
+    fd.append('caption', caption);
+    fd.append('parse_mode', 'HTML');
+    fd.append('photo', new Blob([png], { type: 'image/png' }), `flow_${code}.png`);
+    try {
+      const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendPhoto`, { method: 'POST', body: fd });
+      if (r.ok) return true;
+    } catch (e) {
+      console.log('telegram failed', 'sendPhoto');
+    }
+  }
+  return tg(env, 'sendMessage', { chat_id: chat, text: caption + (png ? '' : '\n（圖暫時畫不出來，先看表）'),
+    parse_mode: 'HTML', disable_web_page_preview: true });
 }
 
 // ───────────── 電腦上傳摘要：POST /summary（Authorization: Bearer SUMMARY_KEY）─────────────
@@ -466,4 +601,5 @@ export default {
   },
 };
 
-export { handle, statusLine, fmt, find, twNow, card, diagLines, sameSecret, quote };
+export { handle, statusLine, fmt, find, twNow, card, diagLines, sameSecret, quote, flowCaption, flowChartConfig,
+  flowSummary, handleCallback };
