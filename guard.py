@@ -28,6 +28,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
+import flows
 import levels
 import preopen
 
@@ -57,6 +58,11 @@ HOT_EVERY = 15        # 有持股鎖漲停時，改成每 15 秒看一次（漲�
 RELOCK_SECS = 30      # 打開後要再鎖住超過 30 秒，之後又打開才會再通知
 MAX_LU_ALERTS = 5     # 漲停打開每檔每天最多通知幾次
 TABLE_KICK = (14, 5)  # 收盤後這個時間叫「全市場支撐壓力表」（levels.yml）
+FLOWS_FROM = (14, 30)  # 三大法人：證交所大約 14:30～15:00 公布，這時候開始每 2 分鐘看一次
+FLOWS_NO_FUT = (15, 40)  # 過了這時間期交所還沒公布台指期，就先發現貨的部分
+FLOWS_UNTIL = (16, 30)  # 等到這時間還沒公布就收工（之後每 15 分鐘的排程會再補）
+FLOWS_LAST = (20, 0)  # 排程補發最晚到這時間
+FLOWS_EVERY = 120
 # 收盤後的出場提醒（12/09 回測 2,954 個 ▲：這兩條加上跌破支二，平均少虧最多、抱最短）
 REARM_SECS = 300      # 跌破通知過的線：現價站回那條線上面 5 分鐘，之後又跌破就再通知
 MAX_REBREAK = 3       # 同一條線一天最多再通知幾次
@@ -130,6 +136,10 @@ class Telegram:
 
     def send(self, text, silent=False):
         return self.call('sendMessage', chat_id=self.chat, text=text,
+                         disable_notification=bool(silent), disable_web_page_preview=True)
+
+    def send_html(self, text, silent=False):
+        return self.call('sendMessage', chat_id=self.chat, text=text, parse_mode='HTML',
                          disable_notification=bool(silent), disable_web_page_preview=True)
 
     def updates(self, offset, wait=0):
@@ -449,21 +459,30 @@ def status_line(lv, q):
 
 def kick_table():
     """用這次執行自帶的 GITHUB_TOKEN 叫 levels.yml，cron-job.org 就不用再設第二個排程。"""
+    return _dispatch('levels.yml', {}, '全市場支撐壓力表')
+
+
+def kick_flows():
+    """收盤後另外叫一次守門員專門等三大法人（這次的執行到 15:00 會超過 GitHub 6 小時上限）。"""
+    return _dispatch('guard.yml', {'flows': 'true'}, '三大法人')
+
+
+def _dispatch(workflow, inputs, what):
     token = os.environ.get('GITHUB_TOKEN', '')
     repo = os.environ.get('GITHUB_REPOSITORY', '')
     if not token or not repo:
-        log('沒有 GITHUB_TOKEN，跳過叫全市場支撐壓力表')
+        log(f'沒有 GITHUB_TOKEN，跳過叫{what}')
         return False
     try:
-        r = requests.post(f'https://api.github.com/repos/{repo}/actions/workflows/levels.yml/dispatches',
-                          json={'ref': 'main'}, timeout=20,
+        r = requests.post(f'https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches',
+                          json={'ref': 'main', 'inputs': inputs}, timeout=20,
                           headers={'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json',
                                    'X-GitHub-Api-Version': '2022-11-28'})
         ok = r.status_code == 204
-        log('已叫全市場支撐壓力表' if ok else f'叫全市場支撐壓力表失敗（HTTP {r.status_code}）')
+        log(f'已叫{what}' if ok else f'叫{what}失敗（HTTP {r.status_code}）')
         return ok
     except Exception as e:
-        log(f'叫全市場支撐壓力表失敗（{type(e).__name__}）')
+        log(f'叫{what}失敗（{type(e).__name__}）')
         return False
 
 
@@ -967,7 +986,45 @@ class Guard:
         if self.st.get('table_kick') != today.isoformat() and kick_table():
             self.st['table_kick'] = today.isoformat()
             self.store.save()
+        if self.st.get('flows_sent') != today.isoformat() and self.st.get('flows_kick') != today.isoformat():
+            if kick_flows():
+                self.st['flows_kick'] = today.isoformat()
+                self.store.save()
         log('收工')
+
+    # ───────── 三大法人（收盤後，一天一則） ─────────
+    def send_flows(self, day, need_futures=True, test=False):
+        """組好就送；證交所（或期交所，need_futures 時）還沒公布回傳 False。"""
+        try:
+            text = flows.build(day, prev_trading_day, self.st.setdefault('fi_hist', {}), need_futures)
+        except Exception as e:
+            log(f'三大法人抓取出錯：{type(e).__name__}')
+            return False
+        if not text:
+            return False
+        head = '（測試）' if test else ''
+        if not self.tg.send_html(head + text):             # HTML 被拒就改送純文字
+            import html as _html
+            plain = _html.unescape(re.sub(r'</?(b|pre)>', '', text))
+            if not self.tg.send(head + plain):
+                return False
+        if not test:
+            self.st['flows_sent'] = day.isoformat()
+        self.store.save()
+        log('三大法人：已送出' + ('（測試）' if test else ''))
+        return True
+
+    def flows_wait(self, today):
+        """14:30 起每 2 分鐘看一次，公布了就發；等待時照樣回 Telegram 指令。"""
+        last = 0
+        while self.st.get('flows_sent') != today.isoformat() and hm(now_tw()) < FLOWS_UNTIL:
+            if hm(now_tw()) >= FLOWS_FROM and time.time() - last >= FLOWS_EVERY:
+                last = time.time()
+                if self.send_flows(today, need_futures=hm(now_tw()) < FLOWS_NO_FUT):
+                    break
+            self.handle_updates(wait=50)
+        if self.st.get('flows_sent') != today.isoformat():
+            log('三大法人：到 16:30 還沒公布，交給之後的排程補發')
 
 
 HELP = ('我是持股守門員，可以這樣跟我說：\n'
@@ -991,6 +1048,8 @@ def main():
         log('Secrets 少了：' + '、'.join(missing) + '（repo → Settings → Secrets and variables → Actions）')
         sys.exit(1)
     tg = Telegram(TOKEN, CHAT)
+    if os.environ.get('GITHUB_ACTIONS') == 'true':    # 排隊等過的執行拿到的是舊存檔：先拉最新的再讀
+        subprocess.run(['git', 'pull', '-q', '--ff-only'], cwd=ROOT, capture_output=True)
     store = Store(KEY)
     guard = Guard(store, tg)
     if store.key_changed:
@@ -1000,6 +1059,15 @@ def main():
 
     if os.environ.get('KICK_TABLE') == 'true':      # 測試用：只叫全市場表
         kick_table()
+        return
+    if os.environ.get('FLOWS_TEST') == 'true':      # 測試用：馬上傳一次最近一個交易日的三大法人
+        d = now_tw().date()
+        if not is_trading_day(d) or hm(now_tw()) < FLOWS_FROM:
+            d = prev_trading_day(d)
+        if not guard.send_flows(d, need_futures=False, test=True):
+            d = prev_trading_day(d)                 # 今天的還沒公布：用前一個交易日
+            if not guard.send_flows(d, need_futures=False, test=True):
+                tg.send('（測試）三大法人資料抓不到', silent=True)
         return
     if os.environ.get('PREOPEN_TEST') == 'true':    # 測試用：馬上傳一次開盤前提醒
         d = now_tw().date()
@@ -1013,6 +1081,15 @@ def main():
     n = now_tw()
     today = n.date()
     manual = EVENT in ('workflow_dispatch', 'repository_dispatch', 'manual')
+    flows_due = (is_trading_day(today) and store.st.get('flows_sent') != today.isoformat()
+                 and FLOWS_FROM <= hm(n) < FLOWS_LAST)
+    if os.environ.get('FLOWS') == 'true':           # 收盤後被叫來專門等三大法人
+        if is_trading_day(today) and store.st.get('flows_sent') != today.isoformat() and hm(n) < FLOWS_LAST:
+            guard.flows_wait(today)
+            if store.st.get('flows_sent') != today.isoformat() and FLOWS_UNTIL <= hm(now_tw()) < FLOWS_LAST:
+                guard.send_flows(today, need_futures=False)   # 16:30 以後才被叫：直接試一次
+        store.save()
+        return
     if is_trading_day(today) and WAKE <= hm(n) < END and store.st['done'] != today.isoformat():
         guard.run_day(today)
     elif manual:
@@ -1023,6 +1100,9 @@ def main():
         elif time.time() - store.st.get('done_at', 0) > 15 * 60:
             tg.send('測試成功 ✅ 今天已經收盤，下一個交易日 08:45 開工。', silent=True)
         log('手動／外部觸發：回報狀態後結束')
+    elif flows_due:                                  # 排程補發：上面那次沒等到（或沒被叫起來）
+        guard.send_flows(today, need_futures=hm(n) < FLOWS_NO_FUT)
+        log('排程：處理完指令、看過三大法人後結束')
     else:
         log('排程：處理完指令後結束')
     store.save()
