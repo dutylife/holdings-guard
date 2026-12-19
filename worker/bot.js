@@ -450,11 +450,18 @@ function flowCaption(code, name, rec) {
   const fl = rec.fl;
   const head = [`📊 ${esc(code)} ${esc(name)}　法人買賣超（張）`,
     esc(flowSummary(fl, 1, '外資')), esc(flowSummary(fl, 2, '投信'))];
-  const rows = [padW('日期', 5) + padW('外資', 7) + padW('投信', 6) + padW('自營', 6) + padW('收盤', 7)];
-  for (const r of [...fl].reverse().slice(0, 10)) {
-    rows.push(padW(mmdd(r[0]), 5) + padW(lotsTxt(r[1], '-'), 7) + padW(lotsTxt(r[2], '-'), 6) + padW(lotsTxt(r[3], '-'), 6)
-      + padW(fmt(r[4]), 7));
-  }
+  // 每欄寬度照最長的數字算，再空一格（華通外資 −14,469 這種五位數也不會黏在一起）
+  const heads = ['日期', '外資', '投信', '自營', '收盤'];
+  const build = (comma) => {
+    const n = (v) => (comma ? lotsTxt(v, '-') : lotsTxt(v, '-').replace(/,/g, ''));
+    const cs = [...fl].reverse().slice(0, 10).map((r) => [mmdd(r[0]), n(r[1]), n(r[2]), n(r[3]), fmt(r[4])]);
+    const ws = heads.map((h, i) => Math.max(dispW(h), ...cs.map((c) => dispW(c[i]))) + (i ? 1 : 0));
+    return [cs, ws];
+  };
+  let [cells, widths] = build(true);
+  if (widths.reduce((a, b) => a + b, 0) > 31) [cells, widths] = build(false);   // 手機一行大約 31 格：太寬就拿掉千分位
+  const line = (c) => c.map((x, i) => padW(x, widths[i])).join('');
+  const rows = [line(heads), ...cells.map(line)];
   const tail = `紅綠柱＝外資買賣超、橘線＝收盤（資料到 ${md(rec.d)}）`;
   let out = head.join('\n') + `\n<pre>${esc(rows.join('\n'))}</pre>\n` + esc(tail);
   while (out.length > 1000 && rows.length > 4) {      // 保險：太長就少幾天
@@ -479,6 +486,7 @@ function flowChartConfig(rec) {
     },
     options: {
       legend: { display: false },
+      layout: { padding: { top: 12, right: 4 } },
       scales: {
         xAxes: [{ gridLines: { display: false }, ticks: { fontSize: 13, maxRotation: 0, autoSkip: true, maxTicksLimit: 6 } }],
         yAxes: [
