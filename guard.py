@@ -30,6 +30,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 import flows
 import levels
+import watch as W
 import preopen
 
 TW = timezone(timedelta(hours=8))
@@ -63,6 +64,9 @@ FLOWS_NO_FUT = (15, 40)  # 過了這時間期交所還沒公布台指期，就�
 FLOWS_UNTIL = (16, 30)  # 等到這時間還沒公布就收工（之後每 15 分鐘的排程會再補）
 FLOWS_LAST = (20, 0)  # 排程補發最晚到這時間
 FLOWS_EVERY = 120
+WATCH_INST_FROM = (15, 30)    # 盯盤：投信轉賣（證交所 T86 大約 15:00～16:30 公布）
+WATCH_INST_UNTIL = (18, 0)
+WATCH_MARGIN_FROM = (21, 30)  # 盯盤：融資（證交所大約 21:00 後公布）
 # 收盤後的出場提醒（12/09 回測 2,954 個 ▲：這兩條加上跌破支二，平均少虧最多、抱最短）
 REARM_SECS = 300      # 跌破通知過的線：現價站回那條線上面 5 分鐘，之後又跌破就再通知
 MAX_REBREAK = 3       # 同一條線一天最多再通知幾次
@@ -593,6 +597,14 @@ class Guard:
             return self.cmd_sell(m.group(2), self._shares(m.group(3), m.group(4)))
         if t in ('持股', '清單', 'list'):
             return self.cmd_list()
+        if t in ('盯', '盯盤', '盯哪些'):
+            return self.cmd_watch_list()
+        m = re.match(r'^(不盯|取消盯|別盯)\s*(\S+)\s*$', t)
+        if m:
+            return self.cmd_unwatch(m.group(2))
+        m = re.match(r'^盯\s+(.+)$', t)
+        if m:
+            return self.cmd_watch(m.group(1))
         if t.lower() in ('說明', 'help', 'start', '?', '？', '指令'):
             return self.tg.send(HELP)
         m = re.match(r'^(查詢|查|看)?\s*(\S+)$', t)
@@ -726,6 +738,210 @@ class Guard:
                 sent += 1
         log(f'收盤檢查：通知 {sent} 則')
 
+    # ───────── 盯盤條件（watch.py） ─────────
+    def cmd_watch(self, text):
+        token, rule = W.parse(text)
+        if token is None:
+            return self.tg.send(rule)
+        hit = self._pick(token)
+        if not hit:
+            return
+        code, name, market = hit
+        self.st.setdefault('watch', {})[code] = {'name': name, 'market': market, **rule}
+        self.store.save()
+        lv = self._fresh_levels(code, market) or {}
+        self.tg.send(f'👀 開始盯 {code} {name}\n{W.describe(rule)}\n'
+                     f'（現在 支一 {W.fmt(lv.get("s1"))}、支二 {W.fmt(lv.get("s2"))}、'
+                     f'壓一 {W.fmt(lv.get("r1"))}、壓二 {W.fmt(lv.get("r2"))}）\n'
+                     f'每個條件一天只通知一次；取消傳「不盯 {name}」')
+
+    def cmd_unwatch(self, token):
+        hit = self._pick(token)
+        if not hit:
+            return
+        code, name, _m = hit
+        if (self.st.get('watch') or {}).pop(code, None) is None:
+            return self.tg.send(f'{code} {name} 本來就沒在盯')
+        self.store.save()
+        self.tg.send(f'不盯 {code} {name} 了')
+
+    def cmd_watch_list(self):
+        ws = self.st.get('watch') or {}
+        if not ws:
+            return self.tg.send('目前沒有盯任何股票。\n例：盯 世芯 上 4870 量 6000 下 4460 融資 500')
+        self.tg.send(f'目前盯 {len(ws)} 檔：\n' + '\n'.join(f'{c} {w["name"]}　{W.describe(w)}' for c, w in ws.items()))
+
+    def _watch_once(self, code, key, today):
+        """同一檔、同一個條件，一天只通知一次。"""
+        sent = self.st.setdefault('watch_sent', {})
+        k = f'{code}:{key}'
+        if sent.get(k) == today.isoformat():
+            return False
+        sent[k] = today.isoformat()
+        for old in [x for x, d in sent.items() if d < today.isoformat()]:
+            sent.pop(old, None)
+        return True
+
+    def watch_intraday(self, today):
+        """盤中：碰到「上」那條 → 👀（要看收盤才算）。"""
+        n = 0
+        for code, w in (self.st.get('watch') or {}).items():
+            up = w.get('up')
+            if up is None:
+                continue
+            try:
+                q = quote(code, w['market'])
+            except RuntimeError:
+                continue
+            if not q or q.get('day') != today or not q.get('high') or q['high'] < up:
+                continue
+            if self._watch_once(code, 'touch', today):
+                need = f'量超過 {w["vol"]:,} 張' if w.get('vol') else f'量超過 20 日均量 {w.get("vol_x") or 1.5:g} 倍'
+                self.tg.send(f'👀 {w["name"]} 盤中站上 {W.fmt(up)}（現價 {W.fmt(q.get("price"))}）\n'
+                             f'還要收盤站穩、{need}才算確認。')
+                n += 1
+        if n:
+            self.store.save()
+            log(f'盯盤：盤中通知 {n} 則')
+
+    def watch_close(self, today):
+        """收盤後：站上「上」而且量夠 → 🚀；跌破「下」→ ⚠️。順便記下今天收盤、漲跌，晚上融資要用。"""
+        n = 0
+        day = self.st.setdefault('watch_day', {})
+        for code, w in (self.st.get('watch') or {}).items():
+            try:
+                bars = daily_bars(code, w['market'], today + timedelta(days=1))
+            except RuntimeError:
+                continue
+            if bars is None or bars.empty or bars['date'].iloc[-1] != today.isoformat():
+                continue
+            d = bars[bars['volume'] > 0].reset_index(drop=True)
+            if len(d) < 2:
+                continue
+            row, prev = d.iloc[-1], d.iloc[-2]
+            close, vol = float(row['close']), float(row['volume']) / 1000
+            v20 = float(d['volume'].iloc[-21:-1].mean()) / 1000 if len(d) > 5 else 0
+            chg = (close / float(prev['close']) - 1) * 100
+            day[code] = {'date': today.isoformat(), 'close': close, 'chg': chg}
+            up = w.get('up')
+            if up is not None and close >= up:
+                enough = vol >= w['vol'] if w.get('vol') else (v20 > 0 and vol >= (w.get('vol_x') or 1.5) * v20)
+                if enough and self._watch_once(code, 'confirm', today):
+                    hi60 = float(d['high'].iloc[-61:-1].max()) if len(d) > 2 else None
+                    hi250 = float(d['high'].iloc[:-1].max()) if len(d) > 2 else None
+                    above = [f'60 日最高 {W.fmt(hi60)}'] if hi60 and hi60 > close else []
+                    if hi250 and hi250 > close and hi250 != hi60:
+                        above.append(f'一年最高 {W.fmt(hi250)}')
+                    self.tg.send(f'🚀 {w["name"]} 收盤 {W.fmt(close)} 站上 {W.fmt(up)}，'
+                                 f'量 {vol:,.0f} 張（20 日均量 {vol / v20:.1f} 倍）→ 確認噴出\n'
+                                 + (('上面：' + '、'.join(above)) if above else '已經在一年新高，上面沒有套牢區')
+                                 + '\n可以加碼')
+                    n += 1
+            lv = self._fresh_levels(code, w['market']) or {}
+            broken = [px for px in w.get('down') or [] if close < px]
+            if broken:                                      # 一次跌破好幾條：只講最低那條
+                px = min(broken)
+                if self._watch_once(code, f'down{px:g}', today):
+                    self.tg.send(f'⚠️ {w["name"]} 收盤 {W.fmt(close)} 跌破 {W.fmt(px)} → '
+                                 f'{W.down_note(w, px, lv.get("s2"))}')
+                    n += 1
+        self.st['watch_close'] = today.isoformat()
+        self.store.save()
+        log(f'盯盤：收盤通知 {n} 則')
+
+    def watch_inst(self, today):
+        """投信轉賣：前一天還在買、今天賣超 N 張以上。回傳 True＝今天的資料看過了。"""
+        ws = {c: w for c, w in (self.st.get('watch') or {}).items() if w.get('trust') and w['market'] == 'TW'}
+        if not ws:
+            self.st['watch_inst'] = today.isoformat()
+            return True
+        try:
+            now = W.trust_nets(today, set(ws))
+        except Exception as e:
+            log(f'盯盤：投信資料抓不到（{type(e).__name__}）')
+            return False
+        if now is None:
+            return False
+        hist = self.st.setdefault('trust_hist', {})
+        prev_day = prev_trading_day(today).isoformat()
+        missing = [c for c in ws if prev_day not in (hist.get(c) or {})]
+        if missing:
+            time.sleep(2)
+            try:
+                before = W.trust_nets(prev_trading_day(today), set(missing)) or {}
+            except Exception:
+                before = {}
+            for c, v in before.items():
+                hist.setdefault(c, {})[prev_day] = v
+        n = 0
+        for c, w in ws.items():
+            v = now.get(c)
+            if v is None:
+                continue
+            hist.setdefault(c, {})[today.isoformat()] = v
+            for k in sorted(hist[c])[:-10]:
+                hist[c].pop(k, None)
+            y = hist[c].get(prev_day)
+            if y is not None and y > 0 and v <= -w['trust'] and self._watch_once(c, 'trust', today):
+                self.tg.send(f'⚠️ {w["name"]} 投信由買轉賣：昨天 {W.signed(y)} 張，今天 {W.signed(v)} 張 → 主力下車，先減碼')
+                n += 1
+        self.st['watch_inst'] = today.isoformat()
+        self.store.save()
+        log(f'盯盤：投信通知 {n} 則')
+        return True
+
+    def watch_margin(self, today):
+        """融資大增、股價漲不動 → 散戶在接棒。回傳 True＝今天的資料看過了。"""
+        ws = {c: w for c, w in (self.st.get('watch') or {}).items()
+              if (w.get('margin') or w.get('margin_pct')) and w['market'] == 'TW'}
+        if not ws:
+            self.st['watch_margin'] = today.isoformat()
+            return True
+        try:
+            rows = W.margin_rows(today, set(ws))
+        except Exception as e:
+            log(f'盯盤：融資資料抓不到（{type(e).__name__}）')
+            return False
+        if rows is None:
+            return False
+        n = 0
+        for c, w in ws.items():
+            if c not in rows:
+                continue
+            before, now = rows[c]
+            if before is None or now is None:
+                continue
+            inc = now - before
+            need = w['margin'] if w.get('margin') else before * w['margin_pct'] / 100
+            info = (self.st.get('watch_day') or {}).get(c) or {}
+            chg = info.get('chg') if info.get('date') == today.isoformat() else None
+            if chg is None:
+                try:
+                    bars = daily_bars(c, w['market'], today + timedelta(days=1))
+                    if bars is not None and len(bars) >= 2 and bars['date'].iloc[-1] == today.isoformat():
+                        chg = (float(bars['close'].iloc[-1]) / float(bars['close'].iloc[-2]) - 1) * 100
+                except RuntimeError:
+                    pass
+            if inc >= need and chg is not None and chg < W.FLAT_CHG and self._watch_once(c, 'margin', today):
+                self.tg.send(f'⚠️ {w["name"]} 融資單日 {W.signed(inc)} 張（餘額 {now:,}），股價只 {W.signed(chg, 1)}% '
+                             f'→ 散戶在接棒，先收一半')
+                n += 1
+        self.st['watch_margin'] = today.isoformat()
+        self.store.save()
+        log(f'盯盤：融資通知 {n} 則')
+        return True
+
+    def watch_after_hours(self, today, n):
+        """盤後的排程順便看：收盤條件（萬一盤中那次沒跑到）、投信、融資。"""
+        if not is_trading_day(today) or not self.st.get('watch'):
+            return
+        if hm(n) >= TABLE_KICK and self.st.get('watch_close') != today.isoformat():
+            self.watch_close(today)
+        if WATCH_INST_FROM <= hm(n) and self.st.get('watch_inst') != today.isoformat():
+            self.watch_inst(today)
+        if hm(n) >= WATCH_MARGIN_FROM and self.st.get('watch_margin') != today.isoformat():
+            self.watch_margin(today)
+
     def cmd_query(self, token):
         hit = self._pick(token)
         if not hit:
@@ -851,7 +1067,9 @@ class Guard:
     def check_quotes(self, today):
         """回傳 (試了幾檔, 成功筆數, 有今天成交的筆數)。"""
         tried = ok = traded = 0
-        live_quotes([(c, h['market']) for c, h in self.st['holdings'].items()])   # 一次抓全部（即時）
+        items = [(c, h['market']) for c, h in self.st['holdings'].items()]
+        items += [(c, w['market']) for c, w in (self.st.get('watch') or {}).items() if c not in self.st['holdings']]
+        live_quotes(items)                                      # 一次抓全部（持股＋盯盤，即時）
         for code, h in list(self.st['holdings'].items()):
             lv = self.st['levels'].get(code)
             if not lv or (lv.get('s1') is None and lv.get('s2') is None):
@@ -891,6 +1109,10 @@ class Guard:
             self.tg.send('\n'.join(text))
             self.store.save()
             log('發出 1 則跌破通知')
+        try:
+            self.watch_intraday(today)
+        except Exception as e:
+            log(f'盯盤：盤中檢查出錯（{type(e).__name__}）')
         return tried, ok, traded
 
     def _limit_check(self, code, h, q, lv, today):
@@ -1014,6 +1236,11 @@ class Guard:
                 log(f'收盤檢查出錯：{type(e).__name__}')
             self.st['close_check'] = today.isoformat()
             self.store.save()
+        if self.st.get('watch') and self.st.get('watch_close') != today.isoformat():
+            try:
+                self.watch_close(today)
+            except Exception as e:
+                log(f'盯盤：收盤檢查出錯（{type(e).__name__}）')
         if self.st.get('table_kick') != today.isoformat() and kick_table():
             self.st['table_kick'] = today.isoformat()
             self.store.save()
@@ -1057,6 +1284,14 @@ class Guard:
             self.handle_updates(wait=50)
         if waited and self.st.get('flows_sent') != today.isoformat():
             log('三大法人：到 16:30 還沒公布，交給之後的排程補發')
+        last = 0
+        while (self.st.get('watch') and self.st.get('watch_inst') != today.isoformat()
+               and hm(now_tw()) < WATCH_INST_UNTIL):             # 盯盤的投信轉賣：T86 出來就看
+            if hm(now_tw()) >= WATCH_INST_FROM and time.time() - last >= 180:
+                last = time.time()
+                if self.watch_inst(today):
+                    break
+            self.handle_updates(wait=50)
 
 
 HELP = ('我是持股守門員，可以這樣跟我說：\n'
@@ -1067,6 +1302,9 @@ HELP = ('我是持股守門員，可以這樣跟我說：\n'
         '2330 或 台積　只查這檔的支撐壓力，不加入持股（盤中幾秒就回，'
         '還會告訴你今天有沒有跌破支一又站回）\n'
         '買進日 3661 12/3　改買進日（收盤提醒從這天算）\n'
+        '盯 世芯 上 4870 量 6000 下 4460 融資 500　不用持有也能盯（上＝盤中碰到、收盤站上帶量；下＝收盤跌破；'
+        '投信 N＝投信由買轉賣 N 張；融資 N 或 N%＝融資大增股價漲不動）\n'
+        '盯　看在盯哪些；不盯 世芯　取消\n'
         '一則訊息可以打好幾行，一行一個。\n\n'
         '每個交易日 08:45 左右開工，先傳一則開盤前提醒（美股、台指期夜盤、VIX，加上回測的開高／開低機率）；盤中跌破支一、支二各通知一次，漲停被打開也會馬上通知，'
         '站回那條線上面 5 分鐘以上又跌破，會再通知（一天最多 3 次）。\n'
@@ -1137,6 +1375,10 @@ def main():
         log('排程：處理完指令、看過三大法人後結束')
     else:
         log('排程：處理完指令後結束')
+    try:
+        guard.watch_after_hours(today, n)              # 盯盤：收盤條件補做、投信、融資
+    except Exception as e:
+        log(f'盯盤：盤後檢查出錯（{type(e).__name__}）')
     store.save()
 
 
