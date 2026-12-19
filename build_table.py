@@ -24,6 +24,7 @@ import levels
 
 WORKERS = 6
 MIN_UNIVERSE = 500          # 名單少於這個數字，代表名單沒抓好
+MARKET_MIN = 300            # 上市、上櫃各自少於這個數字，代表那個市場的名單沒抓好（12/18 上櫃整個不見）
 
 
 def latest_session(now):
@@ -85,7 +86,11 @@ def main():
             prev = {}
     session = latest_session(G.now_tw())
     lagging = sum(1 for r in prev.get('s', {}).values() if r[7] < session.isoformat())
-    if prev.get('date') == session.isoformat() and len(prev.get('s', {})) > 1000 \
+    per_market = {m: sum(1 for r in prev.get('s', {}).values() if r[1] == m) for m in ('TW', 'TWO')}
+    lost = [m for m, n in per_market.items() if n < MARKET_MIN]
+    if prev.get('s') and lost:
+        G.log(f'上一份表少了整個{"、".join(G.MARKET_NAME[m] for m in lost)}，再算一次')
+    elif prev.get('date') == session.isoformat() and len(prev.get('s', {})) > 1000 \
             and lagging < 100 and os.environ.get('FORCE') != '1':
         G.log(f'表已經是 {session} 收盤的，不用重算')
         return
@@ -94,6 +99,18 @@ def main():
     universe = dict(G.stock_lists())
     for code, v in etf_list().items():
         universe.setdefault(code, v)
+    for m in ('TW', 'TWO'):                     # 某個市場的名單還是太少：把上一份表裡那個市場的股票補回來
+        have = sum(1 for _n, mk in universe.values() if mk == m)
+        old = {c: (r[0], r[1]) for c, r in prev.get('s', {}).items() if r[1] == m}
+        if len(old) >= MARKET_MIN and have < 0.5 * len(old):
+            G.log(f'{G.MARKET_NAME[m]}名單只抓到 {have} 檔，沿用上一份表的 {len(old)} 檔')
+            for c, v in old.items():
+                universe.setdefault(c, v)
+    count = {m: sum(1 for _n, mk in universe.values() if mk == m) for m in ('TW', 'TWO')}
+    G.log(f'名單：上市 {count["TW"]} 檔、上櫃 {count["TWO"]} 檔')
+    if min(count.values()) < MARKET_MIN:
+        G.log('有一個市場的名單幾乎是空的，這次不發布，保留上一份表')
+        sys.exit(1)
     if len(universe) < MIN_UNIVERSE:
         G.log(f'公司名單只有 {len(universe)} 檔，看起來沒抓好，這次不發布')
         sys.exit(1)

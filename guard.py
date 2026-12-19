@@ -402,20 +402,51 @@ def stock_lists():
     out = {}
     for market, url in (('TW', 'https://openapi.twse.com.tw/v1/opendata/t187ap03_L'),
                         ('TWO', 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O')):
-        try:
-            r = requests.get(url, headers=UA, timeout=20)
-            r.raise_for_status()
-            for rec in r.json():
-                code = next((str(rec[k]).strip() for k in ('公司代號', 'SecuritiesCompanyCode', 'CompanyCode', 'Code')
-                             if rec.get(k)), '')
-                name = next((str(rec[k]).strip() for k in ('公司簡稱', 'CompanyAbbreviation', 'CompanyShortName',
-                                                             '公司名稱', 'CompanyName') if rec.get(k)), '')
-                if code and name:
-                    out.setdefault(code, (name, market))
-        except Exception as e:
-            log(f'公司名單（{MARKET_NAME[market]}）抓不到（{type(e).__name__}）')
+        got, err = 0, None
+        for wait in (0, 5, 15):                 # 12/18 櫃買中心一次抓不到，整個上櫃就從查詢表消失：多試兩次
+            if wait:
+                time.sleep(wait)
+            try:
+                r = requests.get(url, headers=UA, timeout=20)
+                r.raise_for_status()
+                for rec in r.json():
+                    code = next((str(rec[k]).strip() for k in ('公司代號', 'SecuritiesCompanyCode', 'CompanyCode', 'Code')
+                                 if rec.get(k)), '')
+                    name = next((str(rec[k]).strip() for k in ('公司簡稱', 'CompanyAbbreviation', 'CompanyShortName',
+                                                                 '公司名稱', 'CompanyName') if rec.get(k)), '')
+                    if code and name:
+                        out.setdefault(code, (name, market))
+                        got += 1
+                if got:
+                    break
+            except Exception as e:
+                err = e
+        if not got:
+            log(f'公司名單（{MARKET_NAME[market]}）抓不到（{type(err).__name__ if err else "空的"}），改用證交所 ISIN 名單')
+            for code, name in isin_list(market).items():
+                out.setdefault(code, (name, market))
     _LISTS = out
     return out
+
+
+def isin_list(market):
+    """備用名單：證交所「有價證券代號」頁（上市 strMode=2、上櫃 strMode=4），只取 4 碼的股票。"""
+    mode = {'TW': 2, 'TWO': 4}[market]
+    for wait in (0, 5, 15):
+        if wait:
+            time.sleep(wait)
+        try:
+            r = requests.get(f'https://isin.twse.com.tw/isin/C_public.jsp?strMode={mode}', headers=UA, timeout=30)
+            r.raise_for_status()
+            text = r.content.decode('cp950', errors='replace')
+            rows = re.findall(r'<td[^>]*>(\d{4})\u3000([^<]+?)</td>', text)
+            out = {c: n.strip() for c, n in rows}
+            if out:
+                return out
+        except Exception:
+            continue
+    log(f'ISIN 名單（{MARKET_NAME[market]}）也抓不到')
+    return {}
 
 
 def find_stock(token):
