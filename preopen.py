@@ -6,6 +6,12 @@
 - 但照訊號 9:00 買 0050 抱到收盤只有 51～53%、台指期 48～49%，等於丟銅板，所以這裡只給掛單建議。
 - VIX 超過 20 的日子，加權一天振幅平均 1.40%，20 以下 0.97%（大約多 4 成）。
 
+回測（12/23 做的，2016-12～2026-12，2,425 個交易日）：前一晚費半大跌，台股不只開低，開盤後也容易續跌
+- 費半 ≤ −3%（182 次）：收黑 85%、跌超過 2% 24%、開盤後續跌 66%、盤中最低平均 −2.30%
+- 費半 ≤ −4% 且台積電 ADR ≤ −3%（76 次）：收黑 88%、跌超過 2% 37%、開盤後續跌 70%、盤中最低平均 −3.00%
+- 費半 ≥ +3%（183 次）：收黑只有 17%、平均 +1.13%、開盤後續漲 65%
+（平常日：收黑 45%、開盤後續跌 47%、盤中最低平均 −0.50%）
+
 這裡的數字只傳到 Telegram，不寫進 log（repo 是公開的）。
 """
 from __future__ import annotations
@@ -30,6 +36,27 @@ ODDS = {
     (None, 'up'): (84.1, 1323), (None, 'down'): (25.8, 997),
 }
 VIX_HIGH = 20
+
+# 費半／台積電ADR 大漲大跌 →（標題, 回測說明, 建議）
+SOX_BIG_DOWN = ('⚠️ 大跌警報', '回測 76 次：收黑 88%、跌超過 2% 有 37%、開盤後續跌 70%、盤中最低平均 −3.0%',
+                '👉 09:00 先別買，掛單放低 2～3%；持股盯好支一、支二')
+SOX_DOWN = ('⚠️ 大跌警報', '回測 182 次：收黑 85%、跌超過 2% 有 24%、開盤後續跌 66%、盤中最低平均 −2.3%',
+            '👉 09:00 先別買，掛單放低 2% 左右；持股盯好支一、支二')
+SOX_UP = ('🚀 大漲訊號', '回測 183 次：收紅 83%、平均 +1.1%、開盤後續漲 65%',
+          '👉 要賣的股票等開盤後再賣，別開盤前就掛低價賣')
+
+
+def sox_alert(sox, tsm):
+    """費半（＋台積電ADR）漲跌 → (標題, 回測, 建議) 或 None。"""
+    if sox is None:
+        return None
+    if sox <= -0.04 and tsm is not None and tsm <= -0.03:
+        return SOX_BIG_DOWN
+    if sox <= -0.03:
+        return SOX_DOWN
+    if sox >= 0.03:
+        return SOX_UP
+    return None
 
 
 def _md(d):
@@ -154,6 +181,8 @@ def build(today: date, prev_day: date):
     """回傳要傳的文字；全部抓不到回 None。"""
     nq, us_day = us_move('%5EIXIC', today, prev_day)
     dj, _ = us_move('%5EDJI', today, prev_day)
+    sox, _ = us_move('%5ESOX', today, prev_day)       # 12/23：費半、台積電ADR（大跌警報用）
+    tsm, _ = us_move('TSM', today, prev_day)
     vix = vix_last(today)
     nt = night_taifex(today, prev_day) or night_mis()
 
@@ -168,6 +197,13 @@ def build(today: date, prev_day: date):
         us = a if a == b and a else ('mix' if a and b else (a or b))
         word = {'up': '都漲', 'down': '都跌', 'mix': '一漲一跌'}.get(us, '平盤')
         lines.append(f'美股 {_md(us_day)}：那指 {_pct(nq)}　道瓊 {_pct(dj)} → {word}')
+        if sox is not None or tsm is not None:
+            lines.append('費半 ' + (_pct(sox) if sox is not None else '抓不到') +
+                         '　台積電ADR ' + (_pct(tsm) if tsm is not None else '抓不到'))
+    alert = sox_alert(sox, tsm) if us_day is not None else None
+    if alert:                            # 警報放最上面（標題下一行）
+        head = f'{alert[0]}：費半 {_pct(sox)}' + (f'、台積電ADR {_pct(tsm)}' if tsm is not None else '')
+        lines[1:1] = [head, alert[1], alert[2], '──────']
     night = None
     if nt:
         night = _dir(nt[1])
@@ -195,7 +231,12 @@ def build(today: date, prev_day: date):
             lines.append('👉 方向不明，照平常做')
     if vix is not None and vix > VIX_HIGH:
         lines.append('👉 波動大約多 4 成：停損放寬或部位縮小')
-    lines.append('（只猜得準開盤；9 點進場到收盤勝率約 5 成，別拿來追價）')
+    if alert and alert is not SOX_UP:
+        lines.append('（費半大跌的日子開盤後續跌約 7 成，跟平常不一樣：9 點別接刀）')
+    elif alert:
+        lines.append('（費半大漲的日子開盤後續漲約 6 成半，但別追開盤第一根）')
+    else:
+        lines.append('（只猜得準開盤；9 點進場到收盤勝率約 5 成，別拿來追價）')
     return '\n'.join(lines)
 
 
