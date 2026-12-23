@@ -643,10 +643,14 @@ class Guard:
 
     # ---------- 休息／上班（12/23：停工跟發報分開）----------
     def rest_day(self, today):
-        """今天是不是休息日：Telegram「休息」或 repo 變數 GUARD_REST（YYYY-MM-DD，可用逗號分開好幾天）。"""
+        """今天是不是休息日：Telegram「休息」、repo 裡的 rest.txt 或變數 GUARD_REST（YYYY-MM-DD）。"""
         iso = today.isoformat()
-        env = [x.strip() for x in os.environ.get('GUARD_REST', '').split(',') if x.strip()]
-        return self.st.get('rest') == iso or iso in env
+        days = {x.strip() for x in os.environ.get('GUARD_REST', '').split(',') if x.strip()}
+        try:                                    # rest.txt：一行一個日期（Claude 幫忙排休用）
+            days |= {x.split('#')[0].strip() for x in (ROOT / 'rest.txt').read_text(encoding='utf-8').splitlines()}
+        except OSError:
+            pass
+        return self.st.get('rest') == iso or iso in days
 
     def cmd_rest(self, which=None):
         n = now_tw()

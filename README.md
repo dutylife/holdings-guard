@@ -42,4 +42,4 @@
 - 部署：Secrets 加上 `LEVELS_BOT_TOKEN`、`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`，
   到 Actions →「部署查詢機器人」→ Run workflow。
 
-- 休息：Telegram 傳「休息」（收盤後傳＝下一個交易日）、「休息 明天」、「上班」；或 repo 變數 `GUARD_REST`（YYYY-MM-DD，逗號分開）。休息日只停盯持股／盯盤，開盤前提醒、三大法人照發，指令照常處理。
+- 休息：Telegram 傳「休息」（收盤後傳＝下一個交易日）、「休息 明天」、「上班」；或 repo 裡的 `rest.txt`（一行一個日期 YYYY-MM-DD）。休息日只停盯持股／盯盤，開盤前提醒、三大法人照發，指令照常處理。
