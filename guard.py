@@ -106,6 +106,13 @@ def prev_trading_day(d):
     return p
 
 
+def next_trading_day(d):
+    p = d + timedelta(days=1)
+    while not is_trading_day(p):
+        p += timedelta(days=1)
+    return p
+
+
 def fmt(v):
     """價位顯示：整數不帶小數，其他最多兩位。"""
     if v is None:
@@ -597,6 +604,11 @@ class Guard:
             return self.cmd_sell(m.group(2), self._shares(m.group(3), m.group(4)))
         if t in ('持股', '清單', 'list'):
             return self.cmd_list()
+        m = re.match(r'^(休息|停工|放假)\s*(今天|明天)?\s*$', t)
+        if m:
+            return self.cmd_rest(m.group(2))
+        if t in ('上班', '開工', '復工', '回來上班'):
+            return self.cmd_back()
         if t in ('盯', '盯盤', '盯哪些'):
             return self.cmd_watch_list()
         m = re.match(r'^(不盯|取消盯|別盯)\s*(\S+)\s*$', t)
@@ -628,6 +640,33 @@ class Guard:
             self.tg.send('有好幾檔符合，請改用代號：\n' + '\n'.join(f'{c} {n}' for c, n, _ in hits))
             return None
         return hits[0]
+
+    # ---------- 休息／上班（12/23：停工跟發報分開）----------
+    def rest_day(self, today):
+        """今天是不是休息日：Telegram「休息」或 repo 變數 GUARD_REST（YYYY-MM-DD，可用逗號分開好幾天）。"""
+        iso = today.isoformat()
+        env = [x.strip() for x in os.environ.get('GUARD_REST', '').split(',') if x.strip()]
+        return self.st.get('rest') == iso or iso in env
+
+    def cmd_rest(self, which=None):
+        n = now_tw()
+        d = n.date()
+        if which == '明天' or not is_trading_day(d) or hm(n) >= END:
+            d = next_trading_day(d)
+        self.st['rest'] = d.isoformat()
+        self.store.save()
+        return self.tg.send(f'好，{d.month}/{d.day} 休息：不盯持股、不盯盤。\n'
+                            '開盤前提醒、收盤後三大法人照發；查詢、買賣指令照常。\n'
+                            '要提早回來傳「上班」。')
+
+    def cmd_back(self):
+        was = self.st.get('rest')
+        self.st['rest'] = ''
+        self.store.save()
+        n = now_tw()
+        if is_trading_day(n.date()) and WAKE <= hm(n) < END and was == n.date().isoformat():
+            return self.tg.send('收到，回來上班：下一次排程（15 分鐘內）就開始盯。')
+        return self.tg.send('收到，照常上班。')
 
     def cmd_buy(self, token, shares):
         hit = self._pick(token)
@@ -1305,6 +1344,8 @@ HELP = ('我是持股守門員，可以這樣跟我說：\n'
         '盯 世芯 上 4870 量 6000 下 4460 融資 500　不用持有也能盯（上＝盤中碰到、收盤站上帶量；下＝收盤跌破；'
         '投信 N＝投信由買轉賣 N 張；融資 N 或 N%＝融資大增股價漲不動）\n'
         '盯　看在盯哪些；不盯 世芯　取消\n'
+        '休息　今天（收盤後傳＝下一個交易日）不盯盤；休息 明天　明天休息；上班　提早回來\n'
+        '（休息日開盤前提醒、三大法人照發，查詢和買賣指令照常）\n'
         '一則訊息可以打好幾行，一行一個。\n\n'
         '每個交易日 08:45 左右開工，先傳一則開盤前提醒（美股、費半、台積電ADR、台指期夜盤、VIX，加上回測的開高／開低機率；費半跌超過 3% 會加⚠️大跌警報）；盤中跌破支一、支二各通知一次，漲停被打開也會馬上通知，'
         '站回那條線上面 5 分鐘以上又跌破，會再通知（一天最多 3 次）。\n'
@@ -1360,7 +1401,14 @@ def main():
                 guard.send_flows(today, need_futures=False)   # 16:30 以後才被叫：直接試一次
         store.save()
         return
-    if is_trading_day(today) and WAKE <= hm(n) < END and store.st['done'] != today.isoformat():
+    resting = is_trading_day(today) and guard.rest_day(today)
+    if resting and WAKE <= hm(n) < END:              # 休息日：只發開盤前提醒，不盯盤
+        guard.preopen(today)
+        if store.st.get('rest_note') != today.isoformat():
+            store.st['rest_note'] = today.isoformat()
+            tg.send('今天休息：不盯持股、不盯盤。收盤後三大法人照發。\n要回來傳「上班」。', silent=True)
+        log('休息日：不盯盤')
+    elif is_trading_day(today) and WAKE <= hm(n) < END and store.st['done'] != today.isoformat():
         guard.run_day(today)
     elif manual:
         if not is_trading_day(today):
@@ -1376,7 +1424,8 @@ def main():
     else:
         log('排程：處理完指令後結束')
     try:
-        guard.watch_after_hours(today, n)              # 盯盤：收盤條件補做、投信、融資
+        if not resting:
+            guard.watch_after_hours(today, n)          # 盯盤：收盤條件補做、投信、融資（休息日不做）
     except Exception as e:
         log(f'盯盤：盤後檢查出錯（{type(e).__name__}）')
     store.save()

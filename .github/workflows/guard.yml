@@ -62,3 +62,4 @@ jobs:
           PREOPEN_TEST: ${{ inputs.test_preopen }}
           FLOWS: ${{ inputs.flows }}
           FLOWS_TEST: ${{ inputs.test_flows }}
+          GUARD_REST: ${{ vars.GUARD_REST }}       # 休息日（YYYY-MM-DD，逗號分開）：只停盯盤，三大法人照發
