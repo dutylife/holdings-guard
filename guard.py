@@ -647,7 +647,8 @@ class Guard:
         iso = today.isoformat()
         days = {x.strip() for x in os.environ.get('GUARD_REST', '').split(',') if x.strip()}
         try:                                    # rest.txt：一行一個日期（Claude 幫忙排休用）
-            days |= {x.split('#')[0].strip() for x in (ROOT / 'rest.txt').read_text(encoding='utf-8').splitlines()}
+            with open(os.path.join(ROOT, 'rest.txt'), encoding='utf-8') as f:
+                days |= {x.split('#')[0].strip() for x in f}
         except OSError:
             pass
         return self.st.get('rest') == iso or iso in days
